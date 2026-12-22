@@ -1,0 +1,12 @@
+[package]
+name = "metatron-backup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+metatron-core = { workspace = true }
+metatron-engine = { workspace = true }
+ring = { workspace = true }
+zstd = { workspace = true }
+serde = { workspace = true }

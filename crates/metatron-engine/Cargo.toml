@@ -1,0 +1,13 @@
+[package]
+name = "metatron-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+metatron-core = { workspace = true }
+metatron-mem = { workspace = true }
+metatron-wal = { workspace = true }
+metatron-observability = { workspace = true }
+hashbrown = { workspace = true }
+ahash = { workspace = true }

@@ -1,0 +1,12 @@
+**/target/
+**/.zig-cache/
+**/zig-out/
+/sdk/**/build
+/sdk/**/__pycache__
+/sdk/**/node_modules
+/sdk/**/*.so
+/sdk/**/*.a
+/sdk/**/*.o
+/sdk/**/*.class
+*.tmp
+.DS_Store

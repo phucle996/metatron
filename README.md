@@ -1,0 +1,54 @@
+# Metatron
+
+**Metatron** is a share-nothing, Linux-kernel-native **In-RAM KV, Atomic Ephemeral State & Work Queue Engine** written in Rust (Edition 2024 / Rust 1.98).
+
+It combines ultra-low-latency cache/state operations (KV, GCRA rate limiting, fencing leases, compact hashes, flat sorted sets) with a cache-integrated **Work Queue** (3 priorities, delayed execution, visibility timeout with fencing tokens, DLQ, and AI Agent `dedup_key` result caching) on a single lock-free per-core architecture.
+
+## Key Capabilities
+
+- **Share-Nothing Per-Core Runtime (100% Core Utilization):** Probes all host cores at boot (`boot_probe()`) and pins 1 `metatron-frontline-{i}` + 1 `metatron-logistics-{i}` (`SCHED_IDLE`) thread per core. No `--cores` flag.
+- **Flat In-RAM Data Structures (Zero Locks, Zero Pointer-Chasing):**
+  - `ShardTable`: Swiss-style 16-slot SSE2 SIMD hash table (`24B` `TableSlot`, lazy TTL check, incremental rehash).
+  - `SlabArena`: 12 size classes (`32B..64KiB`) on `mmap` pages with `u64` free-bitmap (`tzcnt`) and `madvise(MADV_DONTNEED)` physical RSS reclamation.
+  - `HierarchicalTimingWheel`: 5-level `1 ms` `CoreClock` wheel (`8+6+6+6+6 = 32` bits = 512 slots covering `49.71` days, zero division) shared by KV TTL, Queue delay, and Queue visibility timeout.
+- **Deterministic Memory Governance:**
+  - `LogisticsLane` monitors real cgroup v2 / `/proc/meminfo` usage with **90% → 85% hysteresis**: pauses new Cache admission at `>= 90%`, resumes at `<= 85%` as TTLs drain and `madvise(MADV_DONTNEED)` returns empty pages.
+  - Strict per-`ns_id` RAM ceiling (`QuotaExceeded` on breach).
+  - Dedicated **10% Reserved Queue Pool** (`queue_arena`) so Work Queues keep running even while Cache admission is paused under memory pressure.
+- **Cache + Work Queue Synergy:** `Q_ENQUEUE` checks `dedup_key` in `ShardTable` first (0B queue overhead on cache hit); `Q_ACK` enforces monotonic `fencing_token` anti-zombie checks and optionally writes the job result directly into Cache.
+- **Zero-`fork()` Durability & Backup:** Per-namespace `Ephemeral` or `Durable` mode (`io_uring` `IORING_REGISTER_BUFFERS` Commit Staging Ring with automatic POSIX downgrade) + in-RAM per-core chunked `zstd` backup/restore to local disk or S3-compatible storage (AWS SigV4).
+- **Binary Wire `MTR1` (32B Header, 4 MiB Chunk Cap):** Zero RESP text parsing, 2-way chunked streaming, strict zero-fallback `ns_id` RBAC (`READ`, `WRITE`, `QUEUE`, `ADMIN`, `BACKUP`, `ANALYZE`, `PERF`), native `ANALYZE`/`PERF` PMU probes, SPSC log ring, optional HTTP `/metrics`, and standalone Polyglot SDK in `/sdk`.
+
+## Workspace Layout
+
+- `crates/metatron-core` — Pure primitives (`libc` + `serde` only), `CoreClock` 1 ms, CRC32C, zero-div hashes, boot hardware probe.
+- `crates/metatron-mem` — `SlabArena` (`MADV_DONTNEED`), `ShardTable` (16-slot SIMD), `HierarchicalTimingWheel` (5-level 1 ms), `MemoryPressureMonitor`.
+- `crates/metatron-wal` — Per-core WAL with fixed `CommitStagingRing` (`io_uring` / POSIX).
+- `crates/metatron-engine` — Single-owner `CoreShard` (KV, GCRA Rate Limit, Fencing Lease, Compact Hash/ZSet, WorkQueue, Snapshot/WAL Replay).
+- `crates/metatron-backup` — Zero-`fork()` chunked `zstd` archive + S3 SigV4 client.
+- `crates/metatron-identity` — `ns_0` RBAC store (`PBKDF2-HMAC-SHA256`, zero-fallback) & `vseal:v1:` secret sealing.
+- `crates/metatron-config` — Strict fail-fast `metatron.toml` parser.
+- `crates/metatron-observability` — Per-core SPSC log ring, `CoreMetricsShard` + `/metrics`, static-dispatch `OpProbe` + PMU `PERF`, `SlowQueryRing`.
+- `crates/metatron-wire` — `MTR1` 32B frame codec, chunked stream state machine, `MCTL` UDS codec.
+- `crates/metatron-server` — `metatrond` server binary (`SO_REUSEPORT` TCP/TLS, UDS admin, E2E suite).
+- `crates/metatron-ctl` — `metatronctl` CLI binary.
+- `crates/metatron-sim` — Deterministic Simulation Testing (DST) suite.
+- `sdk/` — Standalone native Rust client (`libmetatron_client` C ABI) and bindings for C11, C++20, Zig, Go, Python, Node.js, Java, and Rust.
+
+## Quick Start
+
+```bash
+# Build binaries
+cargo build --release --bin metatrond --bin metatronctl
+
+# Run daemon (uses 100% of host CPU cores automatically)
+./target/release/metatrond --config docs/metatron.example.toml
+
+# Run CLI commands
+./target/release/metatronctl --addr 127.0.0.1:7432 --ns 0 --user root --password change-me ping
+./target/release/metatronctl --addr 127.0.0.1:7432 --ns 0 --user root --password change-me \
+  ns create 1 app --mode durable --ram-mb 256 --default-ttl-ms 300000
+
+# Run full verification harness (fmt, clippy, unit, DST, E2E, SDK)
+./scripts/test_harness.sh --all
+```

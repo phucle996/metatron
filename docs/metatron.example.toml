@@ -1,0 +1,37 @@
+node_id = 1
+data_dir = "./data"
+listen_addr = "127.0.0.1:7432"
+uds_path = "/tmp/metatrond.sock"
+root_password = "change-me"
+
+[memory]
+high_watermark_pct = 90
+low_watermark_pct = 85
+queue_reserve_pct = 10
+kernel_commit_pct = 5
+probe_interval_ms = 2000
+default_ns_ram_mb = 256
+default_ttl_ms = 300000
+
+[observability]
+log_format = "text"
+log_level = "info"
+metrics_enabled = false
+metrics_addr = "127.0.0.1:9432"
+slow_query_ms = 50
+
+[backup]
+default_target = "./backups"
+chunk_size_kb = 1024
+chunk_timeout_ms = 30000
+# s3_endpoint = "http://127.0.0.1:9000"
+# s3_bucket = "metatron-backups"
+# s3_region = "us-east-1"
+# s3_access_key = ""
+# s3_secret_key = ""
+
+# [tls]
+# cert_path = "/etc/metatron/server.crt"
+# key_path = "/etc/metatron/server.key"
+# ca_cert_path = "/etc/metatron/ca.crt"
+# require_client_cert = false

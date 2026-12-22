@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "metatron-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+
+[dependencies]
+metatron-client = { path = "../../metatron-client" }

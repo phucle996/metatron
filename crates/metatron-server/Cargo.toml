@@ -1,0 +1,29 @@
+[package]
+name = "metatron-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "metatrond"
+path = "src/main.rs"
+
+[dependencies]
+metatron-core = { workspace = true }
+metatron-identity = { workspace = true }
+metatron-config = { workspace = true }
+metatron-mem = { workspace = true }
+metatron-wal = { workspace = true }
+metatron-engine = { workspace = true }
+metatron-backup = { workspace = true }
+metatron-observability = { workspace = true }
+metatron-wire = { workspace = true }
+arc-swap = { workspace = true }
+hashbrown = { workspace = true }
+ahash = { workspace = true }
+libc = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

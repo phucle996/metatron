@@ -1,0 +1,10 @@
+[package]
+name = "metatron-wal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+metatron-core = { workspace = true }
+io-uring = { workspace = true }
+libc = { workspace = true }

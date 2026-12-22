@@ -1,0 +1,9 @@
+[package]
+name = "metatron-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+metatron-core = { workspace = true }
+serde = { workspace = true }

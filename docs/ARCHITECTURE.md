@@ -1,0 +1,48 @@
+# Metatron Architecture
+
+## 1. Execution & Threading Model
+
+At startup, `metatrond` invokes `metatron_core::boot_probe()` to detect:
+- Total CPU core count (`N`)
+- SIMD ISA (`AVX-512` / `AVX2` / `SSE2` / `NEON` / `Scalar`)
+- Kernel I/O capability (`io_uring` vs `POSIX` downgrade)
+
+Each core `i` in `0..N-1` runs a pinned 1-to-1 thread pair:
+- **`metatron-frontline-{i}`**: Uniquely owns `CoreShard` #`i` (`cache_arena`, `queue_arena`, `ShardTable`, `HierarchicalTimingWheel`, per-core `WalWriter`). Single-owner execution eliminates `Mutex`/`RwLock` contention on the hot path. Ticks `CoreClock` (1 ms) and advances the timing wheel continuously.
+- **`metatron-logistics-{i}` (`SCHED_IDLE`)**: Drains the per-core 64B-aligned SPSC log ring to `stdout`/`stderr`, probes OS/cgroup memory usage (`sample_os()`), and handles background maintenance without stalling frontline latency.
+
+Single-key operations route deterministically via `route_key_core(ns_id, key, N)` and queue operations via `route_queue_core(ns_id, queue_name, N)` using division-free Lemire range mapping.
+
+## 2. Memory Layout & Pressure Governance
+
+System/cgroup RAM is partitioned into three distinct budgets:
+1. **~10% OS Headroom**: Reserved for Linux kernel, TCP/kTLS socket buffers, page cache, and `io_uring` SQ/CQ rings (enforced by the 90% high watermark).
+2. **~10% Reserved Work Queue Pool (`queue_arena`)**: Protected slab arena for active jobs, in-flight state, delayed jobs, and DLQ — unaffected when cache admission pauses.
+3. **~80% Dynamic Cache & State (`cache_arena`)**: Governed by two layers:
+   - **Host 90% → 85% Hysteresis**: When OS/cgroup usage reaches `>= 90%`, `cache_admit` flips to `false` (new unpinned cache writes return `MemoryPressure`). When TTL expiration + `madvise(MADV_DONTNEED)` drops usage to `<= 85%`, `cache_admit` resumes.
+   - **Per-Namespace Quota**: Each `ns_id` tracks exact live slab bytes and enforces `ram_limit_bytes` with immediate `QuotaExceeded`.
+
+### Flat Data Structures
+- **`ShardTable`**: Open-addressing 16-slot control groups probed via SSE2 `_mm_cmpeq_epi8` + `_mm_movemask_epi8`. Each `TableSlot` is `24` bytes (`ns_id`, `tag_flags`, `key_len`, packed 64-bit `SlabHandle` with 16-bit ABA generation, and `expire_ms`). Incremental resizing migrates 4 groups per write when load exceeds `87.5%`.
+- **`SlabArena`**: 12 size classes (`32B..64KiB`) on `64KiB` `mmap` pages with a 2-level `u64` free-bitmap (`tzcnt`). Keys and values are co-located contiguously inside a single slot. Empty pages are reclaimed via `madvise(MADV_DONTNEED)`.
+- **`HierarchicalTimingWheel`**: 5 power-of-2 levels at `1 ms` base tick (`8+6+6+6+6 = 32` bits = 512 slots covering `49.71` days + overflow bucket). Uses `CoreClock` with division-free reciprocal `ns -> ms` conversion.
+
+## 3. Work Queue & Cache Synergy
+
+Each `WorkQueue` owns:
+- 3 priority ready rings (`High`, `Normal`, `Low`)
+- Delayed jobs scheduled directly on `HierarchicalTimingWheel` (`TimerKind::QueueDelay`)
+- In-flight jobs tracked with monotonic `fencing_token` and `TimerKind::QueueLease`
+- DLQ ring for jobs exceeding `max_retries`
+
+Synergy flow:
+1. `Q_ENQUEUE` with `dedup_key` checks `ShardTable` (`cache_arena`) first. On hit, it returns `FLAG_DEDUP_CACHE_HIT` with the cached result immediately (0 bytes consumed in `queue_arena`).
+2. `Q_LEASE_JOB` assigns a fresh `fencing_token` and schedules visibility expiry on the 1 ms timing wheel.
+3. `Q_ACK` verifies `fencing_token` (rejecting stale zombie workers with `FencingMismatch`), releases the job from `queue_arena`, and caches `result` under `dedup_key` when `cache_admit` and namespace quota allow (or commits cleanly with `FLAG_CACHE_SKIPPED_PRESSURE` under pressure).
+
+## 4. Durability, Backup & Security
+
+- **WAL (`metatron-wal`)**: Durable namespaces write CRC32C-protected 24B-header records through a preallocated `CommitStagingRing` (`AlignedBuf`), flushed via `io_uring` `WriteFixed` + linked `Fsync(DATASYNC)` (with automatic POSIX `write_all_at` + `sync_data` downgrade).
+- **Backup (`metatron-backup`)**: Zero-`fork()` per-core epoch snapshot export staged in bounded per-core RAM chunk buffers with timeout, compressed via `zstd`, assembled into a single `MTRB` binary archive (local or S3-compatible AWS SigV4).
+- **Identity & Wire**: Strict zero-fallback per-`ns_id` authentication (`PBKDF2-HMAC-SHA256`), `vseal:v1:` ChaCha20-Poly1305 secret sealing, `MTR1` 32B LE frames (4 MiB chunk cap, 2-way chunked streaming), and `MCTL` UDS admin protocol.
+- **Observability**: Per-core 64B-aligned SPSC log ring (`stdout`/`stderr`), 16-bucket `lzcnt` latency histogram with optional HTTP `/metrics`, bounded `SlowQueryRing`, and zero-cost static-dispatch `OpProbe` (`NoopProbe` on hot path; `ActiveOpProbe` + Linux `SYS_perf_event_open` PMU with `getrusage` fallback gated by `PermMask::ANALYZE` and `PermMask::PERF`).
