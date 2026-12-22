@@ -42,6 +42,12 @@ public final class MetatronClient implements AutoCloseable {
     public static final short OP_LEASE_ACQUIRE = 0x0031;
     public static final short OP_LEASE_RENEW = 0x0032;
     public static final short OP_LEASE_RELEASE = 0x0033;
+    public static final short OP_BIT_SET = 0x003A;
+    public static final short OP_BIT_GET = 0x003B;
+    public static final short OP_BIT_COUNT = 0x003C;
+    public static final short OP_BIT_POS = 0x003D;
+    public static final short OP_BIT_MASK = 0x003E;
+    public static final short OP_BIT_OP = 0x003F;
     public static final short OP_Q_ENQUEUE = 0x0040;
     public static final short OP_Q_LEASE_JOB = 0x0041;
     public static final short OP_Q_ACK = 0x0042;
@@ -50,6 +56,12 @@ public final class MetatronClient implements AutoCloseable {
     public static final byte PRIORITY_HIGH = 0;
     public static final byte PRIORITY_NORMAL = 1;
     public static final byte PRIORITY_LOW = 2;
+
+    public static final byte BITOP_AND = 0;
+    public static final byte BITOP_OR = 1;
+    public static final byte BITOP_XOR = 2;
+    public static final byte BITOP_NOT = 3;
+    public static final byte BITOP_ANDNOT = 4;
 
     public static final class MetatronException extends IOException {
         private static final long serialVersionUID = 1L;
@@ -71,6 +83,8 @@ public final class MetatronClient implements AutoCloseable {
     public record EnqueueResult(long jobId, boolean dedupCacheHit, byte[] cachedResult) {}
     public record LeasedJob(long jobId, long fencingToken, int attempts, byte[] dedupKey, byte[] payload) {}
     public record AckResult(boolean ok, boolean cacheSkippedPressure) {}
+    public record BitMaskResult(byte[] previous, byte[] current, long popcount) {}
+    public record BitOpResult(long byteLen, long popcount) {}
 
     private record Frame(short opcode, int flags, int reqId, int nsId, int chunkSeq, byte[] payload) {}
 
@@ -342,6 +356,95 @@ public final class MetatronClient implements AutoCloseable {
         w.writeI64(requeueDelayMs);
         Frame resp = request(OP_Q_NACK, w.finish(), nsId, defaultFlags());
         return decodeBoolOrOk(resp.payload());
+    }
+
+    public boolean bitSet(byte[] key, long bitOffset, boolean value, long ttlMs, boolean pinned) throws IOException {
+        lastAnalyze = null;
+        BinWriter w = new BinWriter();
+        w.writeBytes(key);
+        w.writeI64(bitOffset);
+        w.writeBool(value);
+        w.writeI64(ttlMs);
+        w.writeBool(pinned);
+        Frame resp = request(OP_BIT_SET, w.finish(), nsId, defaultFlags());
+        return decodeBoolOrOk(resp.payload());
+    }
+
+    public boolean bitGet(byte[] key, long bitOffset) throws IOException {
+        lastAnalyze = null;
+        BinWriter w = new BinWriter();
+        w.writeBytes(key);
+        w.writeI64(bitOffset);
+        Frame resp = request(OP_BIT_GET, w.finish(), nsId, defaultFlags());
+        return decodeBoolOrOk(resp.payload());
+    }
+
+    public long bitCount(byte[] key, long startByte, long endByte) throws IOException {
+        lastAnalyze = null;
+        BinWriter w = new BinWriter();
+        w.writeBytes(key);
+        w.writeI64(startByte);
+        w.writeI64(endByte);
+        Frame resp = request(OP_BIT_COUNT, w.finish(), nsId, defaultFlags());
+        BinReader r = new BinReader(resp.payload());
+        long count = r.readI64();
+        lastAnalyze = r.readOptBytes();
+        r.finish();
+        return count;
+    }
+
+    public long bitPos(byte[] key, boolean bit, long startByte, long endByte) throws IOException {
+        lastAnalyze = null;
+        BinWriter w = new BinWriter();
+        w.writeBytes(key);
+        w.writeBool(bit);
+        w.writeI64(startByte);
+        w.writeI64(endByte);
+        Frame resp = request(OP_BIT_POS, w.finish(), nsId, defaultFlags());
+        BinReader r = new BinReader(resp.payload());
+        long pos = r.readI64();
+        lastAnalyze = r.readOptBytes();
+        r.finish();
+        return pos;
+    }
+
+    public BitMaskResult bitMask(byte[] key, int byteOffset, byte op, byte[] mask, long ttlMs, boolean pinned) throws IOException {
+        lastAnalyze = null;
+        BinWriter w = new BinWriter();
+        w.writeBytes(key);
+        w.writeI32(byteOffset);
+        w.writeU8(op);
+        w.writeBytes(mask);
+        w.writeI64(ttlMs);
+        w.writeBool(pinned);
+        Frame resp = request(OP_BIT_MASK, w.finish(), nsId, defaultFlags());
+        BinReader r = new BinReader(resp.payload());
+        byte[] prev = r.readBytes();
+        byte[] cur = r.readBytes();
+        long popcount = r.readI64();
+        lastAnalyze = r.readOptBytes();
+        r.finish();
+        return new BitMaskResult(prev, cur, popcount);
+    }
+
+    public BitOpResult bitOp(byte op, byte[] dstKey, List<byte[]> srcKeys, long ttlMs, boolean pinned) throws IOException {
+        lastAnalyze = null;
+        BinWriter w = new BinWriter();
+        w.writeU8(op);
+        w.writeBytes(dstKey);
+        w.writeI32(srcKeys.size());
+        for (byte[] k : srcKeys) {
+            w.writeBytes(k);
+        }
+        w.writeI64(ttlMs);
+        w.writeBool(pinned);
+        Frame resp = request(OP_BIT_OP, w.finish(), nsId, defaultFlags());
+        BinReader r = new BinReader(resp.payload());
+        long byteLen = r.readI64();
+        long popcount = r.readI64();
+        lastAnalyze = r.readOptBytes();
+        r.finish();
+        return new BitOpResult(byteLen, popcount);
     }
 
     private int defaultFlags() {

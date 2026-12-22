@@ -727,3 +727,217 @@ fn wal_durability_replay() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bitmap_and_bitmask_ops_and_wal_recovery() {
+    use metatron_core::BitOpKind;
+
+    use crate::{BitMaskParams, MAX_BITMAP_BITS, eval_bitop};
+
+    let dir = std::env::temp_dir().join(format!(
+        "metatron-engine-bitmap-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let writer = WalWriter::open(&dir, 0, IoPath::Posix, 64 * 1024, 1024 * 1024).unwrap();
+    let pressure = Arc::new(MemoryPressureMonitor::default());
+    let metrics = Arc::new(CoreMetricsShard::new());
+    let mut shard = CoreShard::new_with_clock(
+        0,
+        16 * 1024 * 1024,
+        CoreClock::new_manual(1_000),
+        Some(writer),
+        Arc::clone(&pressure),
+        metrics,
+    );
+    let ns = NsId(5);
+    shard
+        .register_namespace(NamespaceSpec {
+            ns_id: ns,
+            name: "bits".into(),
+            mode: NamespaceMode::Durable,
+            ram_limit_bytes: 8 * 1024 * 1024,
+            default_ttl_ms: 60_000,
+        })
+        .unwrap();
+    let mut p = NoopProbe;
+
+    assert!(!shard.bit_get(ns, b"bm:1", 0, &mut p).unwrap());
+    assert_eq!(shard.bit_count(ns, b"bm:1", 0, -1, &mut p).unwrap(), 0);
+    assert_eq!(
+        shard.bit_pos(ns, b"bm:1", true, 0, -1, &mut p).unwrap(),
+        None
+    );
+
+    assert!(
+        !shard
+            .bit_set(ns, b"bm:1", 0, true, WriteOpts::default(), &mut p)
+            .unwrap()
+    );
+    assert!(
+        shard
+            .bit_set(ns, b"bm:1", 0, true, WriteOpts::default(), &mut p)
+            .unwrap()
+    );
+    assert!(
+        !shard
+            .bit_set(ns, b"bm:1", 130, true, WriteOpts::default(), &mut p)
+            .unwrap()
+    );
+    assert!(shard.bit_get(ns, b"bm:1", 0, &mut p).unwrap());
+    assert!(!shard.bit_get(ns, b"bm:1", 1, &mut p).unwrap());
+    assert!(shard.bit_get(ns, b"bm:1", 130, &mut p).unwrap());
+    assert_eq!(shard.bit_count(ns, b"bm:1", 0, -1, &mut p).unwrap(), 2);
+    assert_eq!(shard.bit_count(ns, b"bm:1", 0, 0, &mut p).unwrap(), 1);
+    assert_eq!(shard.bit_count(ns, b"bm:1", -1, -1, &mut p).unwrap(), 1);
+    assert_eq!(
+        shard.bit_pos(ns, b"bm:1", true, 0, -1, &mut p).unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        shard.bit_pos(ns, b"bm:1", true, 1, -1, &mut p).unwrap(),
+        Some(130)
+    );
+    assert_eq!(
+        shard.bit_pos(ns, b"bm:1", false, 0, -1, &mut p).unwrap(),
+        Some(1)
+    );
+
+    assert!(
+        shard
+            .bit_set(
+                ns,
+                b"bm:1",
+                MAX_BITMAP_BITS,
+                true,
+                WriteOpts::default(),
+                &mut p
+            )
+            .is_err()
+    );
+
+    let m1 = shard
+        .bit_mask(
+            ns,
+            b"flags:u1",
+            BitMaskParams {
+                byte_offset: 0,
+                op: BitOpKind::Or,
+                mask: &[0b0000_0101, 0b1000_0000],
+                opts: WriteOpts {
+                    ttl_ms: 0,
+                    pinned: true,
+                },
+            },
+            &mut p,
+        )
+        .unwrap();
+    assert_eq!(m1.previous, vec![0, 0]);
+    assert_eq!(m1.current, vec![0b0000_0101, 0b1000_0000]);
+    assert_eq!(m1.popcount, 3);
+
+    let m2 = shard
+        .bit_mask(
+            ns,
+            b"flags:u1",
+            BitMaskParams {
+                byte_offset: 0,
+                op: BitOpKind::AndNot,
+                mask: &[0b0000_0001],
+                opts: WriteOpts {
+                    ttl_ms: 0,
+                    pinned: true,
+                },
+            },
+            &mut p,
+        )
+        .unwrap();
+    assert_eq!(m2.previous, vec![0b0000_0101]);
+    assert_eq!(m2.current, vec![0b0000_0100]);
+    assert_eq!(m2.popcount, 2);
+
+    let m3 = shard
+        .bit_mask(
+            ns,
+            b"flags:u1",
+            BitMaskParams {
+                byte_offset: 1,
+                op: BitOpKind::Xor,
+                mask: &[0xFF],
+                opts: WriteOpts {
+                    ttl_ms: 0,
+                    pinned: true,
+                },
+            },
+            &mut p,
+        )
+        .unwrap();
+    assert_eq!(m3.previous, vec![0x80]);
+    assert_eq!(m3.current, vec![0x7F]);
+    assert_eq!(m3.popcount, 8);
+
+    let a = shard.bit_raw_get(ns, b"bm:1", &mut p).unwrap();
+    let b = shard.bit_raw_get(ns, b"flags:u1", &mut p).unwrap();
+    let union = eval_bitop(BitOpKind::Or, &[&a, &b]).unwrap();
+    let (len, pop) = shard
+        .bit_store_raw(ns, b"bm:union", &union, WriteOpts::default(), &mut p)
+        .unwrap();
+    assert_eq!(len, a.len() as u64);
+    assert_eq!(pop, 10);
+
+    let inv = eval_bitop(BitOpKind::Not, &[&[0x0F, 0xF0]]).unwrap();
+    assert_eq!(inv, vec![0xF0, 0x0F]);
+    let cleared = eval_bitop(BitOpKind::AndNot, &[&[0xFF, 0xAA], &[0x0F]]).unwrap();
+    assert_eq!(cleared, vec![0xF0, 0xAA]);
+
+    pressure.apply_sample(95, 100);
+    assert!(matches!(
+        shard.bit_set(ns, b"bm:blocked", 3, true, WriteOpts::default(), &mut p),
+        Err(MetatronError::MemoryPressure(_))
+    ));
+    assert!(
+        !shard
+            .bit_set(
+                ns,
+                b"bm:pinned",
+                3,
+                true,
+                WriteOpts {
+                    ttl_ms: 0,
+                    pinned: true
+                },
+                &mut p
+            )
+            .unwrap()
+    );
+    pressure.apply_sample(80, 100);
+
+    shard
+        .set(ns, b"plain_kv", b"hello", 10_000, false, &mut p)
+        .unwrap();
+    assert!(matches!(
+        shard.bit_get(ns, b"plain_kv", 0, &mut p),
+        Err(MetatronError::InvalidArgument(_))
+    ));
+
+    let now_ms = shard.now_ms();
+    shard.wal_flush().unwrap();
+    drop(shard);
+
+    let (_, records) = replay_dir(&dir).unwrap();
+    let mut recovered = test_shard(16 * 1024 * 1024, now_ms);
+    let applied = recovered.replay_wal(&records).unwrap();
+    assert_eq!(applied, records.len());
+    assert!(recovered.bit_get(ns, b"bm:1", 130, &mut p).unwrap());
+    assert_eq!(
+        recovered.bit_count(ns, b"flags:u1", 0, -1, &mut p).unwrap(),
+        8
+    );
+    assert_eq!(
+        recovered.bit_count(ns, b"bm:union", 0, -1, &mut p).unwrap(),
+        10
+    );
+    assert!(recovered.bit_get(ns, b"bm:pinned", 3, &mut p).unwrap());
+
+    let _ = fs::remove_dir_all(&dir);
+}

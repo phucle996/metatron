@@ -4,8 +4,8 @@ pub mod wire;
 
 pub use error::{MetatronError, Result};
 pub use ids::{
-    EntryKind, JobId, JobPriority, NamespaceMode, NamespaceSpec, NsId, PermMask, QueueId,
-    SYSTEM_NS_ID,
+    BitOpKind, EntryKind, JobId, JobPriority, NamespaceMode, NamespaceSpec, NsId, PermMask,
+    QueueId, SYSTEM_NS_ID,
 };
 pub use wire::{
     FLAG_ANALYZE, FLAG_CACHE_SKIPPED_PRESSURE, FLAG_CHUNK_ABORT, FLAG_CHUNK_END, FLAG_CHUNK_MORE,

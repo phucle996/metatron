@@ -17,6 +17,7 @@ pub enum WalOp {
     QNack = 10,
     QDlq = 11,
     NsSpec = 12,
+    BitmapOp = 13,
 }
 
 impl WalOp {
@@ -34,6 +35,7 @@ impl WalOp {
             10 => Ok(Self::QNack),
             11 => Ok(Self::QDlq),
             12 => Ok(Self::NsSpec),
+            13 => Ok(Self::BitmapOp),
             _ => Err(MetatronError::CorruptData(format!("unknown wal op: {v}"))),
         }
     }

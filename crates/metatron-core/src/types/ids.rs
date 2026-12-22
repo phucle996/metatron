@@ -123,6 +123,7 @@ pub enum EntryKind {
     Lease = 2,
     Hash = 3,
     ZSet = 4,
+    Bitmap = 5,
 }
 
 impl EntryKind {
@@ -133,8 +134,48 @@ impl EntryKind {
             2 => Ok(Self::Lease),
             3 => Ok(Self::Hash),
             4 => Ok(Self::ZSet),
+            5 => Ok(Self::Bitmap),
             _ => Err(MetatronError::InvalidArgument(format!(
                 "unknown entry kind: {v}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum BitOpKind {
+    #[default]
+    And = 0,
+    Or = 1,
+    Xor = 2,
+    Not = 3,
+    AndNot = 4,
+}
+
+impl BitOpKind {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::And),
+            1 => Ok(Self::Or),
+            2 => Ok(Self::Xor),
+            3 => Ok(Self::Not),
+            4 => Ok(Self::AndNot),
+            _ => Err(MetatronError::InvalidArgument(format!(
+                "unknown bitop kind: {v}"
+            ))),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Result<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "and" => Ok(Self::And),
+            "or" => Ok(Self::Or),
+            "xor" => Ok(Self::Xor),
+            "not" => Ok(Self::Not),
+            "andnot" | "and_not" | "clear" => Ok(Self::AndNot),
+            _ => Err(MetatronError::InvalidArgument(format!(
+                "unknown bitop: {name}"
             ))),
         }
     }

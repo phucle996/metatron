@@ -7,15 +7,17 @@ use metatron_core::{
 };
 
 use crate::{
-    AuthReq, AuthResp, BackupRunReq, BoolResp, CasReq, CasResp, ChunkStatus, ChunkStreamState,
-    CtlFrame, CtlOp, ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq,
-    LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MCTL_HEADER_LEN, MGetReq, MGetResp,
-    MSetReq, MtrFrame, MtrHeader, NsCreateReq, NsDropReq, NsListResp, NsStatsResp, QAckReq,
-    QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq, QEnqueueResp,
-    QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq, RateLimitResp,
-    RestoreRunReq, SetReq, TouchReq, TtlResp, UserGrantReq, UserRevokeReq, ValueResp, WirePayload,
-    ZAddReq, ZRangeReq, ZRangeResp, ZRemReq, encode_ctl_frame, encode_frame, read_ctl_frame,
-    read_ctl_frame_bytes, read_frame, read_frame_bytes, write_ctl_frame, write_frame,
+    AuthReq, AuthResp, BackupRunReq, BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp,
+    BitOpReq, BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ChunkStatus,
+    ChunkStreamState, CtlFrame, CtlOp, ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, IncrResp,
+    KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MCTL_HEADER_LEN, MGetReq,
+    MGetResp, MSetReq, MtrFrame, MtrHeader, NsCreateReq, NsDropReq, NsListResp, NsStatsResp,
+    QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq,
+    QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq,
+    RateLimitResp, RestoreRunReq, SetReq, TouchReq, TtlResp, UserGrantReq, UserRevokeReq,
+    ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq, encode_ctl_frame,
+    encode_frame, read_ctl_frame, read_ctl_frame_bytes, read_frame, read_frame_bytes,
+    write_ctl_frame, write_frame,
 };
 
 fn assert_roundtrip<T>(val: &T)
@@ -350,6 +352,62 @@ fn payload_roundtrip() {
     });
     assert_roundtrip(&ZRangeResp {
         items: vec![(b"m1".to_vec(), -1.5), (b"m2".to_vec(), 2.5)],
+        analyze_bytes: None,
+    });
+    assert_roundtrip(&BitSetReq {
+        key: b"bm:1".to_vec(),
+        bit_offset: 1024,
+        value: true,
+        ttl_ms: 30_000,
+        pinned: true,
+    });
+    assert_roundtrip(&BitGetReq {
+        key: b"bm:1".to_vec(),
+        bit_offset: 1024,
+    });
+    assert_roundtrip(&BitCountReq {
+        key: b"bm:1".to_vec(),
+        start_byte: 0,
+        end_byte: -1,
+    });
+    assert_roundtrip(&BitCountResp {
+        count: 42,
+        analyze_bytes: Some(vec![1, 2, 3]),
+    });
+    assert_roundtrip(&BitPosReq {
+        key: b"bm:1".to_vec(),
+        bit: true,
+        start_byte: 0,
+        end_byte: -1,
+    });
+    assert_roundtrip(&BitPosResp {
+        pos: 1024,
+        analyze_bytes: None,
+    });
+    assert_roundtrip(&BitMaskReq {
+        key: b"flags".to_vec(),
+        byte_offset: 4,
+        op: metatron_core::BitOpKind::AndNot,
+        mask: vec![0x0F, 0xF0],
+        ttl_ms: 60_000,
+        pinned: false,
+    });
+    assert_roundtrip(&BitMaskResp {
+        previous: vec![0xFF, 0xFF],
+        current: vec![0xF0, 0x0F],
+        popcount: 8,
+        analyze_bytes: None,
+    });
+    assert_roundtrip(&BitOpReq {
+        op: metatron_core::BitOpKind::And,
+        dst_key: b"dau:both".to_vec(),
+        src_keys: vec![b"dau:d1".to_vec(), b"dau:d2".to_vec()],
+        ttl_ms: 60_000,
+        pinned: false,
+    });
+    assert_roundtrip(&BitOpResp {
+        byte_len: 128,
+        popcount: 19,
         analyze_bytes: None,
     });
 

@@ -114,6 +114,59 @@ class _MtrAckResult(ctypes.Structure):
     ]
 
 
+MTR_BITOP_AND = 0
+MTR_BITOP_OR = 1
+MTR_BITOP_XOR = 2
+MTR_BITOP_NOT = 3
+MTR_BITOP_ANDNOT = 4
+
+
+class _MtrBitSetOpts(ctypes.Structure):
+    _fields_ = [
+        ("bit_offset", ctypes.c_uint64),
+        ("value", ctypes.c_uint8),
+        ("ttl_ms", ctypes.c_uint64),
+        ("pinned", ctypes.c_uint8),
+    ]
+
+
+class _MtrBitMaskOpts(ctypes.Structure):
+    _fields_ = [
+        ("byte_offset", ctypes.c_uint32),
+        ("op", ctypes.c_uint8),
+        ("mask_ptr", ctypes.POINTER(ctypes.c_uint8)),
+        ("mask_len", ctypes.c_size_t),
+        ("ttl_ms", ctypes.c_uint64),
+        ("pinned", ctypes.c_uint8),
+    ]
+
+
+class _MtrBitMaskResult(ctypes.Structure):
+    _fields_ = [
+        ("previous", _MtrBytes),
+        ("current", _MtrBytes),
+        ("popcount", ctypes.c_uint64),
+    ]
+
+
+class _MtrBitOpOpts(ctypes.Structure):
+    _fields_ = [
+        ("op", ctypes.c_uint8),
+        ("src_ptrs", ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8))),
+        ("src_lens", ctypes.POINTER(ctypes.c_size_t)),
+        ("src_count", ctypes.c_size_t),
+        ("ttl_ms", ctypes.c_uint64),
+        ("pinned", ctypes.c_uint8),
+    ]
+
+
+class _MtrBitOpResult(ctypes.Structure):
+    _fields_ = [
+        ("byte_len", ctypes.c_uint64),
+        ("popcount", ctypes.c_uint64),
+    ]
+
+
 @dataclass(frozen=True)
 class AuthResult:
     ns_id: int
@@ -153,6 +206,19 @@ class LeasedJob:
 class AckResult:
     ok: bool
     cache_skipped_pressure: bool
+
+
+@dataclass(frozen=True)
+class BitMaskResult:
+    previous: bytes
+    current: bytes
+    popcount: int
+
+
+@dataclass(frozen=True)
+class BitOpResult:
+    byte_len: int
+    popcount: int
 
 
 _LIB_CACHE: Optional[ctypes.CDLL] = None
@@ -309,6 +375,63 @@ def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint8),
     ]
     lib.mtr_q_nack.restype = ctypes.c_int32
+
+    lib.mtr_bit_set.argtypes = [
+        handle_p,
+        u8_ptr,
+        ctypes.c_size_t,
+        ctypes.POINTER(_MtrBitSetOpts),
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.mtr_bit_set.restype = ctypes.c_int32
+
+    lib.mtr_bit_get.argtypes = [
+        handle_p,
+        u8_ptr,
+        ctypes.c_size_t,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.mtr_bit_get.restype = ctypes.c_int32
+
+    lib.mtr_bit_count.argtypes = [
+        handle_p,
+        u8_ptr,
+        ctypes.c_size_t,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.mtr_bit_count.restype = ctypes.c_int32
+
+    lib.mtr_bit_pos.argtypes = [
+        handle_p,
+        u8_ptr,
+        ctypes.c_size_t,
+        ctypes.c_uint8,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.mtr_bit_pos.restype = ctypes.c_int32
+
+    lib.mtr_bit_mask.argtypes = [
+        handle_p,
+        u8_ptr,
+        ctypes.c_size_t,
+        ctypes.POINTER(_MtrBitMaskOpts),
+        ctypes.POINTER(_MtrBitMaskResult),
+    ]
+    lib.mtr_bit_mask.restype = ctypes.c_int32
+
+    lib.mtr_bit_op.argtypes = [
+        handle_p,
+        u8_ptr,
+        ctypes.c_size_t,
+        ctypes.POINTER(_MtrBitOpOpts),
+        ctypes.POINTER(_MtrBitOpResult),
+    ]
+    lib.mtr_bit_op.restype = ctypes.c_int32
 
     lib.mtr_set_analyze.argtypes = [handle_p, ctypes.c_uint8]
     lib.mtr_set_analyze.restype = None
@@ -582,3 +705,94 @@ class MetatronClient:
         self._check(self._lib.mtr_last_analyze(self._handle, ctypes.byref(has), ctypes.byref(raw)))
         data = _extract_bytes(self._lib, raw)
         return data if has.value else None
+
+    def bit_set(
+        self,
+        key: bytes | str,
+        bit_offset: int,
+        value: bool,
+        ttl_ms: int = 0,
+        pinned: bool = False,
+    ) -> bool:
+        kb, kl = _to_buf(key)
+        opts = _MtrBitSetOpts(
+            bit_offset=bit_offset,
+            value=1 if value else 0,
+            ttl_ms=ttl_ms,
+            pinned=1 if pinned else 0,
+        )
+        prev = ctypes.c_uint8(0)
+        self._check(self._lib.mtr_bit_set(self._handle, kb, kl, ctypes.byref(opts), ctypes.byref(prev)))
+        return bool(prev.value)
+
+    def bit_get(self, key: bytes | str, bit_offset: int) -> bool:
+        kb, kl = _to_buf(key)
+        val = ctypes.c_uint8(0)
+        self._check(self._lib.mtr_bit_get(self._handle, kb, kl, bit_offset, ctypes.byref(val)))
+        return bool(val.value)
+
+    def bit_count(self, key: bytes | str, start_byte: int = 0, end_byte: int = -1) -> int:
+        kb, kl = _to_buf(key)
+        cnt = ctypes.c_uint64(0)
+        self._check(self._lib.mtr_bit_count(self._handle, kb, kl, start_byte, end_byte, ctypes.byref(cnt)))
+        return int(cnt.value)
+
+    def bit_pos(self, key: bytes | str, bit: bool, start_byte: int = 0, end_byte: int = -1) -> Optional[int]:
+        kb, kl = _to_buf(key)
+        pos = ctypes.c_int64(-1)
+        self._check(
+            self._lib.mtr_bit_pos(self._handle, kb, kl, 1 if bit else 0, start_byte, end_byte, ctypes.byref(pos))
+        )
+        return None if pos.value < 0 else int(pos.value)
+
+    def bit_mask(
+        self,
+        key: bytes | str,
+        byte_offset: int,
+        op: int,
+        mask: bytes | bytearray,
+        ttl_ms: int = 0,
+        pinned: bool = False,
+    ) -> BitMaskResult:
+        kb, kl = _to_buf(key)
+        mb, ml = _to_buf(mask)
+        opts = _MtrBitMaskOpts(
+            byte_offset=byte_offset,
+            op=op,
+            mask_ptr=mb,
+            mask_len=ml,
+            ttl_ms=ttl_ms,
+            pinned=1 if pinned else 0,
+        )
+        raw = _MtrBitMaskResult()
+        self._check(self._lib.mtr_bit_mask(self._handle, kb, kl, ctypes.byref(opts), ctypes.byref(raw)))
+        prev = _extract_bytes(self._lib, raw.previous)
+        cur = _extract_bytes(self._lib, raw.current)
+        return BitMaskResult(previous=prev, current=cur, popcount=int(raw.popcount))
+
+    def bit_op(
+        self,
+        op: int,
+        dst_key: bytes | str,
+        src_keys: list[bytes | str],
+        ttl_ms: int = 0,
+        pinned: bool = False,
+    ) -> BitOpResult:
+        dk, dl = _to_buf(dst_key)
+        bufs = [_to_buf(k) for k in src_keys]
+        n = len(bufs)
+        ptrs = (ctypes.POINTER(ctypes.c_uint8) * n)(
+            *[ctypes.cast(b, ctypes.POINTER(ctypes.c_uint8)) if b is not None else ctypes.POINTER(ctypes.c_uint8)() for b, _ in bufs]
+        )
+        lens = (ctypes.c_size_t * n)(*[l for _, l in bufs])
+        opts = _MtrBitOpOpts(
+            op=op,
+            src_ptrs=ptrs,
+            src_lens=lens,
+            src_count=n,
+            ttl_ms=ttl_ms,
+            pinned=1 if pinned else 0,
+        )
+        raw = _MtrBitOpResult()
+        self._check(self._lib.mtr_bit_op(self._handle, dk, dl, ctypes.byref(opts), ctypes.byref(raw)))
+        return BitOpResult(byte_len=int(raw.byte_len), popcount=int(raw.popcount))

@@ -2,17 +2,19 @@ use std::fmt::Write as _;
 use std::str::FromStr;
 
 use metatron_core::{
-    FLAG_ANALYZE, FLAG_PERF, JobId, JobPriority, MetatronError, MtrOp, NamespaceMode,
+    BitOpKind, FLAG_ANALYZE, FLAG_PERF, JobId, JobPriority, MetatronError, MtrOp, NamespaceMode,
     NamespaceSpec, NsId, PermMask, Result,
 };
 use metatron_observability::{ANALYZE_REPORT_WIRE_LEN, AnalyzeReport, SlowQueryEntry};
 use metatron_wire::{
-    BackupRunReq, BoolResp, CasReq, CasResp, CtlFrame, CtlOp, HDelReq, HGetReq, HSetReq, IncrReq,
-    IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MtrFrame,
-    NsCreateReq, NsDropReq, NsListResp, NsStatsResp, QAckReq, QAckResp, QDlqPeekReq, QDlqPeekResp,
-    QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq,
-    QStatsResp, RateLimitReq, RateLimitResp, RestoreRunReq, SetReq, TouchReq, TtlResp,
-    UserGrantReq, UserRevokeReq, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
+    BackupRunReq, BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp, BitOpReq,
+    BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, CtlFrame, CtlOp,
+    HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq,
+    LeaseRenewReq, LeaseResp, MtrFrame, NsCreateReq, NsDropReq, NsListResp, NsStatsResp, QAckReq,
+    QAckResp, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq,
+    QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq, RateLimitResp, RestoreRunReq,
+    SetReq, TouchReq, TtlResp, UserGrantReq, UserRevokeReq, ValueResp, WirePayload, ZAddReq,
+    ZRangeReq, ZRangeResp, ZRemReq,
 };
 
 use crate::client::{CtlClient, MtrClient};
@@ -53,6 +55,10 @@ Commands:
   lease release <key> <owner> <token>
   hash get <key> <field> | hash set <key> <field> <val> [--ttl-ms <u64>] | hash del <key> <field>
   zset add <key> <score> <member> [--ttl-ms <u64>] | zset range <key> <start> <stop> | zset rem <key> <member>
+  bit set <key> <offset> <0|1> [--ttl-ms <u64>] [--pinned] | bit get <key> <offset>
+  bit count <key> [--start <i64>] [--end <i64>] | bit pos <key> <0|1> [--start <i64>] [--end <i64>]
+  bit mask <key> <and|or|xor|not|andnot> <hex_mask> [--offset <u32>] [--ttl-ms <u64>] [--pinned]
+  bit op <and|or|xor|not|andnot> <dst_key> <src_key>... [--ttl-ms <u64>] [--pinned]
   q enqueue <queue> <payload> [--dedup <key>] [--priority <high|normal|low>] [--delay-ms <u64>] [--max-retries <u16>]
   q lease <queue> [--visibility-ms <u64>]
   q ack <queue> <job_id> <fencing_token> [--result <val>] [--result-ttl-ms <u64>]
@@ -100,6 +106,12 @@ pub enum Command {
     ZSetAdd(ZAddReq),
     ZSetRange(ZRangeReq),
     ZSetRem(ZRemReq),
+    BitSet(BitSetReq),
+    BitGet(BitGetReq),
+    BitCount(BitCountReq),
+    BitPos(BitPosReq),
+    BitMask(BitMaskReq),
+    BitOp(BitOpReq),
     QEnqueue(QEnqueueReq),
     QLease(QLeaseJobReq),
     QAck(QAckReq),
@@ -193,6 +205,12 @@ impl CliArgs {
             Command::ZSetAdd(req) => mtr_req(MtrOp::ZAdd, flags, req),
             Command::ZSetRange(req) => mtr_req(MtrOp::ZRange, flags, req),
             Command::ZSetRem(req) => mtr_req(MtrOp::ZRem, flags, req),
+            Command::BitSet(req) => mtr_req(MtrOp::BitSet, flags, req),
+            Command::BitGet(req) => mtr_req(MtrOp::BitGet, flags, req),
+            Command::BitCount(req) => mtr_req(MtrOp::BitCount, flags, req),
+            Command::BitPos(req) => mtr_req(MtrOp::BitPos, flags, req),
+            Command::BitMask(req) => mtr_req(MtrOp::BitMask, flags, req),
+            Command::BitOp(req) => mtr_req(MtrOp::BitOp, flags, req),
             Command::QEnqueue(req) => mtr_req(MtrOp::QEnqueue, flags, req),
             Command::QLease(req) => mtr_req(MtrOp::QLeaseJob, flags, req),
             Command::QAck(req) => mtr_req(MtrOp::QAck, flags, req),
@@ -278,6 +296,7 @@ where
         "lease" => parse_lease(&mut cur, &mut analyze, &mut perf)?,
         "hash" => parse_hash(&mut cur, &mut analyze, &mut perf)?,
         "zset" => parse_zset(&mut cur, &mut analyze, &mut perf)?,
+        "bit" => parse_bit(&mut cur, &mut analyze, &mut perf)?,
         "q" => parse_queue(&mut cur, &mut analyze, &mut perf)?,
         "backup" => parse_backup(&mut cur, &mut analyze, &mut perf)?,
         other => {
@@ -448,6 +467,41 @@ pub fn format_mtr_response(cmd: &Command, frame: &MtrFrame) -> Result<String> {
                     let _ = write!(out, "{}\t{score}", format_bytes(member));
                 }
             }
+            append_analyze(&mut out, resp.analyze_bytes.as_deref())?;
+            Ok(out)
+        }
+        Command::BitSet(_) | Command::BitGet(_) => {
+            let resp = BoolResp::decode(&frame.payload)?;
+            let mut out = if resp.ok { "1".into() } else { "0".into() };
+            append_analyze(&mut out, resp.analyze_bytes.as_deref())?;
+            Ok(out)
+        }
+        Command::BitCount(_) => {
+            let resp = BitCountResp::decode(&frame.payload)?;
+            let mut out = resp.count.to_string();
+            append_analyze(&mut out, resp.analyze_bytes.as_deref())?;
+            Ok(out)
+        }
+        Command::BitPos(_) => {
+            let resp = BitPosResp::decode(&frame.payload)?;
+            let mut out = resp.pos.to_string();
+            append_analyze(&mut out, resp.analyze_bytes.as_deref())?;
+            Ok(out)
+        }
+        Command::BitMask(_) => {
+            let resp = BitMaskResp::decode(&frame.payload)?;
+            let mut out = format!(
+                "previous={} current={} popcount={}",
+                encode_hex(&resp.previous),
+                encode_hex(&resp.current),
+                resp.popcount
+            );
+            append_analyze(&mut out, resp.analyze_bytes.as_deref())?;
+            Ok(out)
+        }
+        Command::BitOp(_) => {
+            let resp = BitOpResp::decode(&frame.payload)?;
+            let mut out = format!("byte_len={} popcount={}", resp.byte_len, resp.popcount);
             append_analyze(&mut out, resp.analyze_bytes.as_deref())?;
             Ok(out)
         }
@@ -1321,6 +1375,252 @@ fn parse_queue(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -> 
         }
         other => Err(MetatronError::InvalidArgument(format!(
             "unknown q subcommand: {other}"
+        ))),
+    }
+}
+
+fn parse_bit_value(raw: &str) -> Result<bool> {
+    match raw {
+        "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => Err(MetatronError::InvalidArgument(format!(
+            "invalid bit value '{raw}' (expected 0 or 1)"
+        ))),
+    }
+}
+
+fn parse_hex_bytes(raw: &str) -> Result<Vec<u8>> {
+    let trimmed = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    if !trimmed.len().is_multiple_of(2) {
+        return Err(MetatronError::InvalidArgument(format!(
+            "hex mask '{raw}' must have an even number of hex digits"
+        )));
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(MetatronError::InvalidArgument(format!(
+            "invalid hex character '{}'",
+            b as char
+        ))),
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("0x");
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn parse_bit(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -> Result<Command> {
+    let sub = cur.next_required("bit subcommand")?;
+    match sub.as_str() {
+        "set" => {
+            let key = cur.next_required("key")?.into_bytes();
+            let bit_offset = parse_num::<u64>(&cur.next_required("offset")?, "offset")?;
+            let value = parse_bit_value(&cur.next_required("bit")?)?;
+            let mut ttl_ms = 0u64;
+            let mut pinned = false;
+            while let Some(arg) = cur.peek() {
+                let (flag, inline) = split_flag(arg);
+                if try_probe_flag(cur, flag, inline, analyze, perf)? {
+                    continue;
+                }
+                match flag {
+                    "--ttl-ms" => {
+                        ttl_ms = parse_num(&cur.take_flag("--ttl-ms", inline)?, "--ttl-ms")?;
+                    }
+                    "--pinned" => {
+                        cur.take_bool_flag("--pinned", inline)?;
+                        pinned = true;
+                    }
+                    _ => {
+                        return Err(MetatronError::InvalidArgument(format!(
+                            "unexpected argument for bit set: {arg}"
+                        )));
+                    }
+                }
+            }
+            Ok(Command::BitSet(BitSetReq {
+                key,
+                bit_offset,
+                value,
+                ttl_ms,
+                pinned,
+            }))
+        }
+        "get" => {
+            let key = cur.next_required("key")?.into_bytes();
+            let bit_offset = parse_num::<u64>(&cur.next_required("offset")?, "offset")?;
+            parse_trailing_probe_flags(cur, analyze, perf)?;
+            Ok(Command::BitGet(BitGetReq { key, bit_offset }))
+        }
+        "count" => {
+            let key = cur.next_required("key")?.into_bytes();
+            let mut start_byte = 0i64;
+            let mut end_byte = -1i64;
+            while let Some(arg) = cur.peek() {
+                let (flag, inline) = split_flag(arg);
+                if try_probe_flag(cur, flag, inline, analyze, perf)? {
+                    continue;
+                }
+                match flag {
+                    "--start" => {
+                        start_byte = parse_num(&cur.take_flag("--start", inline)?, "--start")?;
+                    }
+                    "--end" => {
+                        end_byte = parse_num(&cur.take_flag("--end", inline)?, "--end")?;
+                    }
+                    _ => {
+                        return Err(MetatronError::InvalidArgument(format!(
+                            "unexpected argument for bit count: {arg}"
+                        )));
+                    }
+                }
+            }
+            Ok(Command::BitCount(BitCountReq {
+                key,
+                start_byte,
+                end_byte,
+            }))
+        }
+        "pos" => {
+            let key = cur.next_required("key")?.into_bytes();
+            let bit = parse_bit_value(&cur.next_required("bit")?)?;
+            let mut start_byte = 0i64;
+            let mut end_byte = -1i64;
+            while let Some(arg) = cur.peek() {
+                let (flag, inline) = split_flag(arg);
+                if try_probe_flag(cur, flag, inline, analyze, perf)? {
+                    continue;
+                }
+                match flag {
+                    "--start" => {
+                        start_byte = parse_num(&cur.take_flag("--start", inline)?, "--start")?;
+                    }
+                    "--end" => {
+                        end_byte = parse_num(&cur.take_flag("--end", inline)?, "--end")?;
+                    }
+                    _ => {
+                        return Err(MetatronError::InvalidArgument(format!(
+                            "unexpected argument for bit pos: {arg}"
+                        )));
+                    }
+                }
+            }
+            Ok(Command::BitPos(BitPosReq {
+                key,
+                bit,
+                start_byte,
+                end_byte,
+            }))
+        }
+        "mask" => {
+            let key = cur.next_required("key")?.into_bytes();
+            let op = BitOpKind::from_name(&cur.next_required("op")?)?;
+            let mask = parse_hex_bytes(&cur.next_required("hex_mask")?)?;
+            let mut byte_offset = 0u32;
+            let mut ttl_ms = 0u64;
+            let mut pinned = false;
+            while let Some(arg) = cur.peek() {
+                let (flag, inline) = split_flag(arg);
+                if try_probe_flag(cur, flag, inline, analyze, perf)? {
+                    continue;
+                }
+                match flag {
+                    "--offset" => {
+                        byte_offset = parse_num(&cur.take_flag("--offset", inline)?, "--offset")?;
+                    }
+                    "--ttl-ms" => {
+                        ttl_ms = parse_num(&cur.take_flag("--ttl-ms", inline)?, "--ttl-ms")?;
+                    }
+                    "--pinned" => {
+                        cur.take_bool_flag("--pinned", inline)?;
+                        pinned = true;
+                    }
+                    _ => {
+                        return Err(MetatronError::InvalidArgument(format!(
+                            "unexpected argument for bit mask: {arg}"
+                        )));
+                    }
+                }
+            }
+            Ok(Command::BitMask(BitMaskReq {
+                key,
+                byte_offset,
+                op,
+                mask,
+                ttl_ms,
+                pinned,
+            }))
+        }
+        "op" => {
+            let op = BitOpKind::from_name(&cur.next_required("op")?)?;
+            let dst_key = cur.next_required("dst_key")?.into_bytes();
+            let mut src_keys = Vec::new();
+            let mut ttl_ms = 0u64;
+            let mut pinned = false;
+            while let Some(arg) = cur.peek() {
+                if arg.starts_with("--") {
+                    let (flag, inline) = split_flag(arg);
+                    if try_probe_flag(cur, flag, inline, analyze, perf)? {
+                        continue;
+                    }
+                    match flag {
+                        "--ttl-ms" => {
+                            ttl_ms = parse_num(&cur.take_flag("--ttl-ms", inline)?, "--ttl-ms")?;
+                        }
+                        "--pinned" => {
+                            cur.take_bool_flag("--pinned", inline)?;
+                            pinned = true;
+                        }
+                        _ => {
+                            return Err(MetatronError::InvalidArgument(format!(
+                                "unexpected argument for bit op: {arg}"
+                            )));
+                        }
+                    }
+                } else {
+                    src_keys.push(cur.next_required("src_key")?.into_bytes());
+                }
+            }
+            if src_keys.is_empty() {
+                return Err(MetatronError::InvalidArgument(
+                    "bit op requires at least one source key".into(),
+                ));
+            }
+            Ok(Command::BitOp(BitOpReq {
+                op,
+                dst_key,
+                src_keys,
+                ttl_ms,
+                pinned,
+            }))
+        }
+        other => Err(MetatronError::InvalidArgument(format!(
+            "unknown bit subcommand: {other}"
         ))),
     }
 }

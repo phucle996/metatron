@@ -41,6 +41,12 @@ const Op = Object.freeze({
   ZADD: 0x0037,
   ZRANGE: 0x0038,
   ZREM: 0x0039,
+  BIT_SET: 0x003a,
+  BIT_GET: 0x003b,
+  BIT_COUNT: 0x003c,
+  BIT_POS: 0x003d,
+  BIT_MASK: 0x003e,
+  BIT_OP: 0x003f,
   Q_ENQUEUE: 0x0040,
   Q_LEASE_JOB: 0x0041,
   Q_ACK: 0x0042,
@@ -51,6 +57,7 @@ const Op = Object.freeze({
 });
 
 const Priority = Object.freeze({ HIGH: 0, NORMAL: 1, LOW: 2 });
+const BitOp = Object.freeze({ AND: 0, OR: 1, XOR: 2, NOT: 3, ANDNOT: 4 });
 
 const CRC32C_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -665,6 +672,95 @@ class MetatronClient {
     const resp = await this._request(Op.Q_NACK, w.finish());
     return this._decodeBoolOrOk(resp.payload);
   }
+
+  async bitSet(key, bitOffset, value, ttlMs = 0, pinned = false) {
+    this._lastAnalyze = null;
+    const w = new BinWriter();
+    w.bytes(key);
+    w.u64(bitOffset);
+    w.bool(value);
+    w.u64(ttlMs);
+    w.bool(pinned);
+    const resp = await this._request(Op.BIT_SET, w.finish());
+    return this._decodeBoolOrOk(resp.payload);
+  }
+
+  async bitGet(key, bitOffset) {
+    this._lastAnalyze = null;
+    const w = new BinWriter();
+    w.bytes(key);
+    w.u64(bitOffset);
+    const resp = await this._request(Op.BIT_GET, w.finish());
+    return this._decodeBoolOrOk(resp.payload);
+  }
+
+  async bitCount(key, startByte = 0, endByte = -1) {
+    this._lastAnalyze = null;
+    const w = new BinWriter();
+    w.bytes(key);
+    w.i64(startByte);
+    w.i64(endByte);
+    const resp = await this._request(Op.BIT_COUNT, w.finish());
+    const r = new BinReader(resp.payload);
+    const count = r.u64();
+    this._lastAnalyze = r.optBytes();
+    r.finish();
+    return count;
+  }
+
+  async bitPos(key, bit, startByte = 0, endByte = -1) {
+    this._lastAnalyze = null;
+    const w = new BinWriter();
+    w.bytes(key);
+    w.bool(bit);
+    w.i64(startByte);
+    w.i64(endByte);
+    const resp = await this._request(Op.BIT_POS, w.finish());
+    const r = new BinReader(resp.payload);
+    const pos = r.i64();
+    this._lastAnalyze = r.optBytes();
+    r.finish();
+    return pos < 0n ? null : pos;
+  }
+
+  async bitMask(key, byteOffset, op, mask, ttlMs = 0, pinned = false) {
+    this._lastAnalyze = null;
+    const w = new BinWriter();
+    w.bytes(key);
+    w.u32(byteOffset);
+    w.u8(op);
+    w.bytes(mask);
+    w.u64(ttlMs);
+    w.bool(pinned);
+    const resp = await this._request(Op.BIT_MASK, w.finish());
+    const r = new BinReader(resp.payload);
+    const previous = r.bytes();
+    const current = r.bytes();
+    const popcount = r.u64();
+    this._lastAnalyze = r.optBytes();
+    r.finish();
+    return { previous, current, popcount };
+  }
+
+  async bitOp(op, dstKey, srcKeys, ttlMs = 0, pinned = false) {
+    this._lastAnalyze = null;
+    const w = new BinWriter();
+    w.u8(op);
+    w.bytes(dstKey);
+    w.u32(srcKeys.length);
+    for (const k of srcKeys) {
+      w.bytes(k);
+    }
+    w.u64(ttlMs);
+    w.bool(pinned);
+    const resp = await this._request(Op.BIT_OP, w.finish());
+    const r = new BinReader(resp.payload);
+    const byteLen = r.u64();
+    const popcount = r.u64();
+    this._lastAnalyze = r.optBytes();
+    r.finish();
+    return { byteLen, popcount };
+  }
 }
 
 module.exports = {
@@ -672,6 +768,7 @@ module.exports = {
   MetatronError,
   Op,
   Priority,
+  BitOp,
   MTR1_HEADER_LEN,
   MTR1_MAX_FRAME_LEN,
   FLAG_ANALYZE,

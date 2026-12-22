@@ -7,7 +7,8 @@ use metatron_wal::WalOp;
 
 use crate::shard::{CacheWrite, CoreShard, is_slot_pinned, unpack_entry_kind};
 use crate::snapshot::{
-    encode_wal_hash_set, encode_wal_kv_del, encode_wal_kv_set, encode_wal_zset_set,
+    encode_wal_bitmap_set, encode_wal_hash_set, encode_wal_kv_del, encode_wal_kv_set,
+    encode_wal_zset_set,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -405,6 +406,11 @@ impl CoreShard {
                     self.wal_buf.clear();
                     encode_wal_zset_set(&mut self.wal_buf, pinned, new_expire_ms, key, &val_copy);
                     self.commit_wal_buf(ns_id, WalOp::ZSetOp, probe)?;
+                }
+                EntryKind::Bitmap => {
+                    self.wal_buf.clear();
+                    encode_wal_bitmap_set(&mut self.wal_buf, pinned, new_expire_ms, key, &val_copy);
+                    self.commit_wal_buf(ns_id, WalOp::BitmapOp, probe)?;
                 }
                 EntryKind::RateLimit | EntryKind::Lease => {}
             }

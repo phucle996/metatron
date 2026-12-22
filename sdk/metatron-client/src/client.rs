@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::payload::{
-    AuthReq, AuthResp, BoolResp, CasReq, CasResp, ErrResp, HDelReq, HGetReq, HSetReq, IncrReq,
-    IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MGetReq,
-    MGetResp, MSetReq, QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq,
-    QEnqueueReq, QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp,
-    RateLimitReq, RateLimitResp, SetReq, TouchReq, TtlResp, ValueResp, WirePayload, ZAddReq,
-    ZRangeReq, ZRangeResp, ZRemReq,
+    AuthReq, AuthResp, BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp, BitOpReq,
+    BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ErrResp, HDelReq,
+    HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq,
+    LeaseResp, MGetReq, MGetResp, MSetReq, QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp,
+    QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq,
+    QStatsResp, RateLimitReq, RateLimitResp, SetReq, TouchReq, TtlResp, ValueResp, WirePayload,
+    ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
 };
 use crate::wire::{
     CHUNK_FLAGS_MASK, ChunkStatus, ChunkStreamState, FLAG_ANALYZE, FLAG_CHUNK_ABORT,
@@ -435,6 +436,83 @@ impl MetatronClient {
         };
         let resp = self.call_payload(MtrOp::QStats, &req)?;
         QStatsResp::decode(&resp.payload)
+    }
+
+    pub fn bit_set(
+        &mut self,
+        key: &[u8],
+        bit_offset: u64,
+        value: bool,
+        ttl_ms: u64,
+        pinned: bool,
+    ) -> Result<bool> {
+        let req = BitSetReq {
+            key: key.to_vec(),
+            bit_offset,
+            value,
+            ttl_ms,
+            pinned,
+        };
+        let resp = self.call_payload(MtrOp::BitSet, &req)?;
+        self.decode_bool_or_ok(&resp.payload)
+    }
+
+    pub fn bit_get(&mut self, key: &[u8], bit_offset: u64) -> Result<bool> {
+        let req = BitGetReq {
+            key: key.to_vec(),
+            bit_offset,
+        };
+        let resp = self.call_payload(MtrOp::BitGet, &req)?;
+        self.decode_bool_or_ok(&resp.payload)
+    }
+
+    pub fn bit_count(&mut self, key: &[u8], start_byte: i64, end_byte: i64) -> Result<u64> {
+        let req = BitCountReq {
+            key: key.to_vec(),
+            start_byte,
+            end_byte,
+        };
+        let resp = self.call_payload(MtrOp::BitCount, &req)?;
+        let decoded = BitCountResp::decode(&resp.payload)?;
+        self.last_analyze = decoded.analyze_bytes;
+        Ok(decoded.count)
+    }
+
+    pub fn bit_pos(
+        &mut self,
+        key: &[u8],
+        bit: bool,
+        start_byte: i64,
+        end_byte: i64,
+    ) -> Result<Option<u64>> {
+        let req = BitPosReq {
+            key: key.to_vec(),
+            bit,
+            start_byte,
+            end_byte,
+        };
+        let resp = self.call_payload(MtrOp::BitPos, &req)?;
+        let decoded = BitPosResp::decode(&resp.payload)?;
+        self.last_analyze = decoded.analyze_bytes;
+        if decoded.pos < 0 {
+            Ok(None)
+        } else {
+            Ok(Some(decoded.pos as u64))
+        }
+    }
+
+    pub fn bit_mask(&mut self, req: &BitMaskReq) -> Result<BitMaskResp> {
+        let resp = self.call_payload(MtrOp::BitMask, req)?;
+        let mut decoded = BitMaskResp::decode(&resp.payload)?;
+        self.last_analyze = decoded.analyze_bytes.take();
+        Ok(decoded)
+    }
+
+    pub fn bit_op(&mut self, req: &BitOpReq) -> Result<BitOpResp> {
+        let resp = self.call_payload(MtrOp::BitOp, req)?;
+        let mut decoded = BitOpResp::decode(&resp.payload)?;
+        self.last_analyze = decoded.analyze_bytes.take();
+        Ok(decoded)
     }
 
     pub fn request(&mut self, op: MtrOp, flags: u32, payload: &[u8]) -> Result<MtrFrame> {

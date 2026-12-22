@@ -14,6 +14,12 @@ pub const MTR_PRIORITY_HIGH: u8 = 0;
 pub const MTR_PRIORITY_NORMAL: u8 = 1;
 pub const MTR_PRIORITY_LOW: u8 = 2;
 
+pub const MTR_BITOP_AND: u8 = 0;
+pub const MTR_BITOP_OR: u8 = 1;
+pub const MTR_BITOP_XOR: u8 = 2;
+pub const MTR_BITOP_NOT: u8 = 3;
+pub const MTR_BITOP_ANDNOT: u8 = 4;
+
 pub const MetatronHandle = opaque {};
 
 pub const MtrBytes = extern struct {
@@ -91,6 +97,42 @@ pub const MtrAckResult = extern struct {
     cache_skipped_pressure: u8,
 };
 
+pub const MtrBitSetOpts = extern struct {
+    bit_offset: u64,
+    value: u8,
+    ttl_ms: u64,
+    pinned: u8,
+};
+
+pub const MtrBitMaskOpts = extern struct {
+    byte_offset: u32,
+    op: u8,
+    mask_ptr: ?[*]const u8,
+    mask_len: usize,
+    ttl_ms: u64,
+    pinned: u8,
+};
+
+pub const MtrBitMaskResult = extern struct {
+    previous: MtrBytes,
+    current: MtrBytes,
+    popcount: u64,
+};
+
+pub const MtrBitOpOpts = extern struct {
+    op: u8,
+    src_ptrs: ?[*]const ?[*]const u8,
+    src_lens: ?[*]const usize,
+    src_count: usize,
+    ttl_ms: u64,
+    pinned: u8,
+};
+
+pub const MtrBitOpResult = extern struct {
+    byte_len: u64,
+    popcount: u64,
+};
+
 pub extern "c" fn mtr_connect(addr: [*:0]const u8) ?*MetatronHandle;
 pub extern "c" fn mtr_auth(h: *MetatronHandle, ns_id: u32, user: [*:0]const u8, pass: [*:0]const u8, out_ns_id: ?*u32, out_perms: ?*u32) i32;
 pub extern "c" fn mtr_ping(h: *MetatronHandle) i32;
@@ -107,6 +149,12 @@ pub extern "c" fn mtr_q_enqueue(h: *MetatronHandle, queue: [*:0]const u8, opts: 
 pub extern "c" fn mtr_q_lease_job(h: *MetatronHandle, queue: [*:0]const u8, visibility_ms: u64, out_res: *MtrLeaseJobResult) i32;
 pub extern "c" fn mtr_q_ack(h: *MetatronHandle, queue: [*:0]const u8, opts: *const MtrAckOpts, out_res: *MtrAckResult) i32;
 pub extern "c" fn mtr_q_nack(h: *MetatronHandle, queue: [*:0]const u8, job_id: u64, fencing_token: u64, requeue_delay_ms: u64, out_ok: ?*u8) i32;
+pub extern "c" fn mtr_bit_set(h: *MetatronHandle, key: ?[*]const u8, key_len: usize, opts: *const MtrBitSetOpts, out_prev: ?*u8) i32;
+pub extern "c" fn mtr_bit_get(h: *MetatronHandle, key: ?[*]const u8, key_len: usize, bit_offset: u64, out_val: *u8) i32;
+pub extern "c" fn mtr_bit_count(h: *MetatronHandle, key: ?[*]const u8, key_len: usize, start_byte: i64, end_byte: i64, out_count: *u64) i32;
+pub extern "c" fn mtr_bit_pos(h: *MetatronHandle, key: ?[*]const u8, key_len: usize, bit: u8, start_byte: i64, end_byte: i64, out_pos: *i64) i32;
+pub extern "c" fn mtr_bit_mask(h: *MetatronHandle, key: ?[*]const u8, key_len: usize, opts: *const MtrBitMaskOpts, out_res: *MtrBitMaskResult) i32;
+pub extern "c" fn mtr_bit_op(h: *MetatronHandle, dst_key: ?[*]const u8, dst_key_len: usize, opts: *const MtrBitOpOpts, out_res: *MtrBitOpResult) i32;
 pub extern "c" fn mtr_set_analyze(h: *MetatronHandle, enabled: u8) void;
 pub extern "c" fn mtr_set_perf(h: *MetatronHandle, enabled: u8) void;
 pub extern "c" fn mtr_last_analyze(h: *const MetatronHandle, out_has: *u8, out_bytes: *MtrBytes) i32;
@@ -281,6 +329,105 @@ pub const Client = struct {
         var ok: u8 = 0;
         try mapStatus(mtr_q_nack(self.handle, queue.ptr, job_id, fencing_token, requeue_delay_ms, &ok));
         return ok != 0;
+    }
+
+    pub fn bitSet(self: *Client, key: []const u8, bit_offset: u64, value: bool, ttl_ms: u64, pinned: bool) Error!bool {
+        var opts = MtrBitSetOpts{
+            .bit_offset = bit_offset,
+            .value = @intFromBool(value),
+            .ttl_ms = ttl_ms,
+            .pinned = @intFromBool(pinned),
+        };
+        var prev: u8 = 0;
+        try mapStatus(mtr_bit_set(self.handle, key.ptr, key.len, &opts, &prev));
+        return prev != 0;
+    }
+
+    pub fn bitGet(self: *Client, key: []const u8, bit_offset: u64) Error!bool {
+        var val: u8 = 0;
+        try mapStatus(mtr_bit_get(self.handle, key.ptr, key.len, bit_offset, &val));
+        return val != 0;
+    }
+
+    pub fn bitCount(self: *Client, key: []const u8, start_byte: i64, end_byte: i64) Error!u64 {
+        var count: u64 = 0;
+        try mapStatus(mtr_bit_count(self.handle, key.ptr, key.len, start_byte, end_byte, &count));
+        return count;
+    }
+
+    pub fn bitPos(self: *Client, key: []const u8, bit: bool, start_byte: i64, end_byte: i64) Error!?u64 {
+        var pos: i64 = -1;
+        try mapStatus(mtr_bit_pos(self.handle, key.ptr, key.len, @intFromBool(bit), start_byte, end_byte, &pos));
+        if (pos < 0) return null;
+        return @intCast(pos);
+    }
+
+    pub fn bitMask(
+        self: *Client,
+        allocator: std.mem.Allocator,
+        key: []const u8,
+        byte_offset: u32,
+        op: u8,
+        mask: []const u8,
+        ttl_ms: u64,
+        pinned: bool,
+    ) (Error || std.mem.Allocator.Error)!struct { previous: []u8, current: []u8, popcount: u64 } {
+        var opts = MtrBitMaskOpts{
+            .byte_offset = byte_offset,
+            .op = op,
+            .mask_ptr = if (mask.len == 0) null else mask.ptr,
+            .mask_len = mask.len,
+            .ttl_ms = ttl_ms,
+            .pinned = @intFromBool(pinned),
+        };
+        var raw = MtrBitMaskResult{
+            .previous = .{ .ptr = null, .len = 0, .cap = 0 },
+            .current = .{ .ptr = null, .len = 0, .cap = 0 },
+            .popcount = 0,
+        };
+        try mapStatus(mtr_bit_mask(self.handle, key.ptr, key.len, &opts, &raw));
+        defer mtr_free_bytes(raw.previous);
+        defer mtr_free_bytes(raw.current);
+        const prev = if (raw.previous.ptr != null and raw.previous.len > 0)
+            try allocator.dupe(u8, raw.previous.ptr.?[0..raw.previous.len])
+        else
+            try allocator.alloc(u8, 0);
+        errdefer allocator.free(prev);
+        const cur = if (raw.current.ptr != null and raw.current.len > 0)
+            try allocator.dupe(u8, raw.current.ptr.?[0..raw.current.len])
+        else
+            try allocator.alloc(u8, 0);
+        return .{ .previous = prev, .current = cur, .popcount = raw.popcount };
+    }
+
+    pub fn bitOp(
+        self: *Client,
+        allocator: std.mem.Allocator,
+        op: u8,
+        dst_key: []const u8,
+        src_keys: []const []const u8,
+        ttl_ms: u64,
+        pinned: bool,
+    ) (Error || std.mem.Allocator.Error)!MtrBitOpResult {
+        const ptrs = try allocator.alloc(?[*]const u8, src_keys.len);
+        defer allocator.free(ptrs);
+        const lens = try allocator.alloc(usize, src_keys.len);
+        defer allocator.free(lens);
+        for (src_keys, 0..) |k, idx| {
+            ptrs[idx] = if (k.len == 0) null else k.ptr;
+            lens[idx] = k.len;
+        }
+        var opts = MtrBitOpOpts{
+            .op = op,
+            .src_ptrs = if (ptrs.len == 0) null else ptrs.ptr,
+            .src_lens = if (lens.len == 0) null else lens.ptr,
+            .src_count = src_keys.len,
+            .ttl_ms = ttl_ms,
+            .pinned = @intFromBool(pinned),
+        };
+        var raw = MtrBitOpResult{ .byte_len = 0, .popcount = 0 };
+        try mapStatus(mtr_bit_op(self.handle, dst_key.ptr, dst_key.len, &opts, &raw));
+        return raw;
     }
 
     pub fn setAnalyze(self: *Client, enabled: bool) void {

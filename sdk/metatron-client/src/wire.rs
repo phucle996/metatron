@@ -69,6 +69,12 @@ pub enum MtrOp {
     ZAdd = 0x0037,
     ZRange = 0x0038,
     ZRem = 0x0039,
+    BitSet = 0x003A,
+    BitGet = 0x003B,
+    BitCount = 0x003C,
+    BitPos = 0x003D,
+    BitMask = 0x003E,
+    BitOp = 0x003F,
 
     QEnqueue = 0x0040,
     QLeaseJob = 0x0041,
@@ -115,6 +121,12 @@ impl MtrOp {
             0x0037 => Ok(Self::ZAdd),
             0x0038 => Ok(Self::ZRange),
             0x0039 => Ok(Self::ZRem),
+            0x003A => Ok(Self::BitSet),
+            0x003B => Ok(Self::BitGet),
+            0x003C => Ok(Self::BitCount),
+            0x003D => Ok(Self::BitPos),
+            0x003E => Ok(Self::BitMask),
+            0x003F => Ok(Self::BitOp),
             0x0040 => Ok(Self::QEnqueue),
             0x0041 => Ok(Self::QLeaseJob),
             0x0042 => Ok(Self::QAck),
@@ -123,6 +135,30 @@ impl MtrOp {
             0x0045 => Ok(Self::QDlqRequeue),
             0x0046 => Ok(Self::QStats),
             _ => Err(Error::Protocol(format!("unknown opcode: 0x{v:04x}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum BitOpKind {
+    #[default]
+    And = 0,
+    Or = 1,
+    Xor = 2,
+    Not = 3,
+    AndNot = 4,
+}
+
+impl BitOpKind {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::And),
+            1 => Ok(Self::Or),
+            2 => Ok(Self::Xor),
+            3 => Ok(Self::Not),
+            4 => Ok(Self::AndNot),
+            _ => Err(Error::InvalidArgument(format!("unknown bitop kind: {v}"))),
         }
     }
 }

@@ -22,6 +22,12 @@ extern "C" {
 #define MTR_PRIORITY_NORMAL 1
 #define MTR_PRIORITY_LOW 2
 
+#define MTR_BITOP_AND 0
+#define MTR_BITOP_OR 1
+#define MTR_BITOP_XOR 2
+#define MTR_BITOP_NOT 3
+#define MTR_BITOP_ANDNOT 4
+
 typedef struct MetatronHandle MetatronHandle;
 
 typedef struct MtrBytes {
@@ -98,6 +104,42 @@ typedef struct MtrAckResult {
     uint8_t ok;
     uint8_t cache_skipped_pressure;
 } MtrAckResult;
+
+typedef struct MtrBitSetOpts {
+    uint64_t bit_offset;
+    uint8_t value;
+    uint64_t ttl_ms;
+    uint8_t pinned;
+} MtrBitSetOpts;
+
+typedef struct MtrBitMaskOpts {
+    uint32_t byte_offset;
+    uint8_t op;
+    const uint8_t *mask_ptr;
+    size_t mask_len;
+    uint64_t ttl_ms;
+    uint8_t pinned;
+} MtrBitMaskOpts;
+
+typedef struct MtrBitMaskResult {
+    MtrBytes previous;
+    MtrBytes current;
+    uint64_t popcount;
+} MtrBitMaskResult;
+
+typedef struct MtrBitOpOpts {
+    uint8_t op;
+    const uint8_t *const *src_ptrs;
+    const size_t *src_lens;
+    size_t src_count;
+    uint64_t ttl_ms;
+    uint8_t pinned;
+} MtrBitOpOpts;
+
+typedef struct MtrBitOpResult {
+    uint64_t byte_len;
+    uint64_t popcount;
+} MtrBitOpResult;
 
 MetatronHandle *mtr_connect(const char *addr);
 
@@ -218,6 +260,57 @@ int32_t mtr_q_nack(
     uint64_t fencing_token,
     uint64_t requeue_delay_ms,
     uint8_t *out_ok
+);
+
+int32_t mtr_bit_set(
+    MetatronHandle *h,
+    const uint8_t *key,
+    size_t key_len,
+    const MtrBitSetOpts *opts,
+    uint8_t *out_prev
+);
+
+int32_t mtr_bit_get(
+    MetatronHandle *h,
+    const uint8_t *key,
+    size_t key_len,
+    uint64_t bit_offset,
+    uint8_t *out_val
+);
+
+int32_t mtr_bit_count(
+    MetatronHandle *h,
+    const uint8_t *key,
+    size_t key_len,
+    int64_t start_byte,
+    int64_t end_byte,
+    uint64_t *out_count
+);
+
+int32_t mtr_bit_pos(
+    MetatronHandle *h,
+    const uint8_t *key,
+    size_t key_len,
+    uint8_t bit,
+    int64_t start_byte,
+    int64_t end_byte,
+    int64_t *out_pos
+);
+
+int32_t mtr_bit_mask(
+    MetatronHandle *h,
+    const uint8_t *key,
+    size_t key_len,
+    const MtrBitMaskOpts *opts,
+    MtrBitMaskResult *out_res
+);
+
+int32_t mtr_bit_op(
+    MetatronHandle *h,
+    const uint8_t *dst_key,
+    size_t dst_key_len,
+    const MtrBitOpOpts *opts,
+    MtrBitOpResult *out_res
 );
 
 void mtr_set_analyze(MetatronHandle *h, uint8_t enabled);

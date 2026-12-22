@@ -8,12 +8,13 @@ use metatron_core::{
 };
 use metatron_observability::{AnalyzeReport, PmuMode, SlowQueryEntry};
 use metatron_wire::{
-    AuthReq, AuthResp, BackupRunReq, CasReq, ChunkStatus, ChunkStreamState, CtlFrame, CtlOp,
-    ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, KeyReq, LeaseAcquireReq, LeaseReleaseReq,
-    LeaseRenewReq, MtrFrame, MtrHeader, NsCreateReq, NsDropReq, QAckReq, QDlqPeekReq,
-    QDlqRequeueReq, QEnqueueReq, QLeaseJobReq, QNackReq, QStatsReq, RateLimitReq, RestoreRunReq,
-    SetReq, TouchReq, UserGrantReq, UserRevokeReq, ValueResp, WirePayload, ZAddReq, ZRangeReq,
-    ZRemReq, read_ctl_frame, read_frame, write_ctl_frame, write_frame,
+    AuthReq, AuthResp, BackupRunReq, BitCountReq, BitGetReq, BitMaskReq, BitOpReq, BitPosReq,
+    BitSetReq, CasReq, ChunkStatus, ChunkStreamState, CtlFrame, CtlOp, ErrResp, HDelReq, HGetReq,
+    HSetReq, IncrReq, KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, MtrFrame, MtrHeader,
+    NsCreateReq, NsDropReq, QAckReq, QDlqPeekReq, QDlqRequeueReq, QEnqueueReq, QLeaseJobReq,
+    QNackReq, QStatsReq, RateLimitReq, RestoreRunReq, SetReq, TouchReq, UserGrantReq,
+    UserRevokeReq, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRemReq, read_ctl_frame, read_frame,
+    write_ctl_frame, write_frame,
 };
 
 use crate::client::{CtlClient, MtrClient};
@@ -340,6 +341,69 @@ fn parse_and_compile_data_and_queue_commands() {
     };
     assert_eq!(op, MtrOp::ZRem);
     assert_eq!(ZRemReq::decode(&payload).unwrap().member, b"m1");
+
+    let bset = parse_args([
+        "bit", "set", "bm:1", "42", "1", "--ttl-ms", "5000", "--pinned",
+    ])
+    .unwrap();
+    let WireRequest::Mtr { op, payload, .. } = bset.compile().unwrap() else {
+        panic!("expected mtr");
+    };
+    assert_eq!(op, MtrOp::BitSet);
+    let bs = BitSetReq::decode(&payload).unwrap();
+    assert_eq!(bs.bit_offset, 42);
+    assert!(bs.value && bs.pinned && bs.ttl_ms == 5000);
+
+    let bget = parse_args(["bit", "get", "bm:1", "42"]).unwrap();
+    let WireRequest::Mtr { op, payload, .. } = bget.compile().unwrap() else {
+        panic!("expected mtr");
+    };
+    assert_eq!(op, MtrOp::BitGet);
+    assert_eq!(BitGetReq::decode(&payload).unwrap().bit_offset, 42);
+
+    let bcnt = parse_args(["bit", "count", "bm:1", "--start", "0", "--end", "7"]).unwrap();
+    let WireRequest::Mtr { op, payload, .. } = bcnt.compile().unwrap() else {
+        panic!("expected mtr");
+    };
+    assert_eq!(op, MtrOp::BitCount);
+    let bc = BitCountReq::decode(&payload).unwrap();
+    assert_eq!((bc.start_byte, bc.end_byte), (0, 7));
+
+    let bpos = parse_args(["bit", "pos", "bm:1", "1"]).unwrap();
+    let WireRequest::Mtr { op, payload, .. } = bpos.compile().unwrap() else {
+        panic!("expected mtr");
+    };
+    assert_eq!(op, MtrOp::BitPos);
+    let bp = BitPosReq::decode(&payload).unwrap();
+    assert!(bp.bit && bp.start_byte == 0 && bp.end_byte == -1);
+
+    let bmask = parse_args([
+        "bit", "mask", "flags:1", "or", "0x05ff", "--offset", "2", "--pinned",
+    ])
+    .unwrap();
+    let WireRequest::Mtr { op, payload, .. } = bmask.compile().unwrap() else {
+        panic!("expected mtr");
+    };
+    assert_eq!(op, MtrOp::BitMask);
+    let bm = BitMaskReq::decode(&payload).unwrap();
+    assert_eq!(bm.op, metatron_core::BitOpKind::Or);
+    assert_eq!(bm.byte_offset, 2);
+    assert_eq!(bm.mask, vec![0x05, 0xFF]);
+    assert!(bm.pinned);
+
+    let bop = parse_args([
+        "bit", "op", "and", "dau:w", "dau:d1", "dau:d2", "--ttl-ms", "60000",
+    ])
+    .unwrap();
+    let WireRequest::Mtr { op, payload, .. } = bop.compile().unwrap() else {
+        panic!("expected mtr");
+    };
+    assert_eq!(op, MtrOp::BitOp);
+    let bo = BitOpReq::decode(&payload).unwrap();
+    assert_eq!(bo.op, metatron_core::BitOpKind::And);
+    assert_eq!(bo.dst_key, b"dau:w");
+    assert_eq!(bo.src_keys, vec![b"dau:d1".to_vec(), b"dau:d2".to_vec()]);
+    assert_eq!(bo.ttl_ms, 60_000);
 
     let enq = parse_args([
         "q",

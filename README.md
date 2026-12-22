@@ -2,7 +2,7 @@
 
 **Metatron** is a share-nothing, Linux-kernel-native **In-RAM KV, Atomic Ephemeral State & Work Queue Engine** written in Rust (Edition 2024 / Rust 1.98).
 
-It combines ultra-low-latency cache/state operations (KV, GCRA rate limiting, fencing leases, compact hashes, flat sorted sets) with a cache-integrated **Work Queue** (3 priorities, delayed execution, visibility timeout with fencing tokens, DLQ, and AI Agent `dedup_key` result caching) on a single lock-free per-core architecture.
+It combines ultra-low-latency cache/state operations (KV, GCRA rate limiting, fencing leases, compact hashes, flat sorted sets, hardware-accelerated bitmasks/bitmaps) with a cache-integrated **Work Queue** (3 priorities, delayed execution, visibility timeout with fencing tokens, DLQ, and AI Agent `dedup_key` result caching) on a single lock-free per-core architecture.
 
 ## Key Capabilities
 
@@ -24,7 +24,7 @@ It combines ultra-low-latency cache/state operations (KV, GCRA rate limiting, fe
 - `crates/metatron-core` — Pure primitives (`libc` + `serde` only), `CoreClock` 1 ms, CRC32C, zero-div hashes, boot hardware probe.
 - `crates/metatron-mem` — `SlabArena` (`MADV_DONTNEED`), `ShardTable` (16-slot SIMD), `HierarchicalTimingWheel` (5-level 1 ms), `MemoryPressureMonitor`.
 - `crates/metatron-wal` — Per-core WAL with fixed `CommitStagingRing` (`io_uring` / POSIX).
-- `crates/metatron-engine` — Single-owner `CoreShard` (KV, GCRA Rate Limit, Fencing Lease, Compact Hash/ZSet, WorkQueue, Snapshot/WAL Replay).
+- `crates/metatron-engine` — Single-owner `CoreShard` (KV, GCRA Rate Limit, Fencing Lease, Compact Hash/ZSet, Flat Bitmask/Bitmap, WorkQueue, Snapshot/WAL Replay).
 - `crates/metatron-backup` — Zero-`fork()` chunked `zstd` archive + S3 SigV4 client.
 - `crates/metatron-identity` — `ns_0` RBAC store (`PBKDF2-HMAC-SHA256`, zero-fallback) & `vseal:v1:` secret sealing.
 - `crates/metatron-config` — Strict fail-fast `metatron.toml` parser.

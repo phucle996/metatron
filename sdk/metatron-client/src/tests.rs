@@ -1047,3 +1047,187 @@ fn ffi_roundtrip() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn bitmask_client_and_ffi_roundtrip() {
+    use crate::ffi::{
+        MtrBitMaskOpts, MtrBitMaskResult, MtrBitOpOpts, MtrBitOpResult, MtrBitSetOpts,
+        mtr_bit_count, mtr_bit_get, mtr_bit_mask, mtr_bit_op, mtr_bit_pos, mtr_bit_set,
+    };
+    use crate::{
+        BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp, BitOpKind, BitOpReq,
+        BitOpResp, BitPosReq, BitPosResp, BitSetReq,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        while let Some(req) = read_frame(&mut sock).unwrap() {
+            let payload = match req.header.opcode {
+                MtrOp::BitSet => {
+                    let r = BitSetReq::decode(&req.payload).unwrap();
+                    assert_eq!(r.bit_offset, 5);
+                    BoolResp {
+                        ok: false,
+                        analyze_bytes: None,
+                    }
+                    .encode()
+                    .unwrap()
+                }
+                MtrOp::BitGet => {
+                    let r = BitGetReq::decode(&req.payload).unwrap();
+                    assert_eq!(r.bit_offset, 5);
+                    BoolResp {
+                        ok: true,
+                        analyze_bytes: None,
+                    }
+                    .encode()
+                    .unwrap()
+                }
+                MtrOp::BitCount => {
+                    let r = BitCountReq::decode(&req.payload).unwrap();
+                    assert_eq!((r.start_byte, r.end_byte), (0, -1));
+                    BitCountResp {
+                        count: 3,
+                        analyze_bytes: None,
+                    }
+                    .encode()
+                    .unwrap()
+                }
+                MtrOp::BitPos => {
+                    let r = BitPosReq::decode(&req.payload).unwrap();
+                    assert!(r.bit);
+                    BitPosResp {
+                        pos: 5,
+                        analyze_bytes: None,
+                    }
+                    .encode()
+                    .unwrap()
+                }
+                MtrOp::BitMask => {
+                    let r = BitMaskReq::decode(&req.payload).unwrap();
+                    assert_eq!(r.op, BitOpKind::Or);
+                    BitMaskResp {
+                        previous: vec![0x00],
+                        current: r.mask,
+                        popcount: 2,
+                        analyze_bytes: None,
+                    }
+                    .encode()
+                    .unwrap()
+                }
+                MtrOp::BitOp => {
+                    let r = BitOpReq::decode(&req.payload).unwrap();
+                    assert_eq!(r.op, BitOpKind::And);
+                    assert_eq!(r.src_keys.len(), 2);
+                    BitOpResp {
+                        byte_len: 2,
+                        popcount: 1,
+                        analyze_bytes: None,
+                    }
+                    .encode()
+                    .unwrap()
+                }
+                other => panic!("unexpected opcode: {other:?}"),
+            };
+            write_frame(
+                &mut sock,
+                &MtrFrame::new(MtrOp::Ok, 0, req.header.req_id, req.header.ns_id, payload),
+            )
+            .unwrap();
+        }
+    });
+
+    let c_addr = CString::new(addr).unwrap();
+    // SAFETY: Calling our C ABI with valid buffers and freeing all returned bytes.
+    unsafe {
+        let h = mtr_connect(c_addr.as_ptr());
+        assert!(!h.is_null());
+
+        let set_opts = MtrBitSetOpts {
+            bit_offset: 5,
+            value: 1,
+            ttl_ms: 60_000,
+            pinned: 0,
+        };
+        let mut prev = 9u8;
+        assert_eq!(
+            mtr_bit_set(h, b"bm".as_ptr(), 2, &set_opts, &mut prev),
+            MTR_OK
+        );
+        assert_eq!(prev, 0);
+
+        let mut val = 0u8;
+        assert_eq!(mtr_bit_get(h, b"bm".as_ptr(), 2, 5, &mut val), MTR_OK);
+        assert_eq!(val, 1);
+
+        let mut cnt = 0u64;
+        assert_eq!(mtr_bit_count(h, b"bm".as_ptr(), 2, 0, -1, &mut cnt), MTR_OK);
+        assert_eq!(cnt, 3);
+
+        let mut pos = -1i64;
+        assert_eq!(
+            mtr_bit_pos(h, b"bm".as_ptr(), 2, 1, 0, -1, &mut pos),
+            MTR_OK
+        );
+        assert_eq!(pos, 5);
+
+        let mask = [0x21u8];
+        let mask_opts = MtrBitMaskOpts {
+            byte_offset: 0,
+            op: BitOpKind::Or as u8,
+            mask_ptr: mask.as_ptr(),
+            mask_len: mask.len(),
+            ttl_ms: 60_000,
+            pinned: 0,
+        };
+        let mut mask_res = MtrBitMaskResult {
+            previous: MtrBytes {
+                ptr: ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            },
+            current: MtrBytes {
+                ptr: ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            },
+            popcount: 0,
+        };
+        assert_eq!(
+            mtr_bit_mask(h, b"bm".as_ptr(), 2, &mask_opts, &mut mask_res),
+            MTR_OK
+        );
+        assert_eq!(mask_res.popcount, 2);
+        assert_eq!(mask_res.current.len, 1);
+        assert_eq!(*mask_res.current.ptr, 0x21);
+        mtr_free_bytes(mask_res.previous);
+        mtr_free_bytes(mask_res.current);
+
+        let s1 = b"k1";
+        let s2 = b"k2";
+        let ptrs = [s1.as_ptr(), s2.as_ptr()];
+        let lens = [s1.len(), s2.len()];
+        let op_opts = MtrBitOpOpts {
+            op: BitOpKind::And as u8,
+            src_ptrs: ptrs.as_ptr(),
+            src_lens: lens.as_ptr(),
+            src_count: 2,
+            ttl_ms: 60_000,
+            pinned: 0,
+        };
+        let mut op_res = MtrBitOpResult::default();
+        assert_eq!(
+            mtr_bit_op(h, b"dst".as_ptr(), 3, &op_opts, &mut op_res),
+            MTR_OK
+        );
+        assert_eq!(op_res.byte_len, 2);
+        assert_eq!(op_res.popcount, 1);
+
+        mtr_close(h);
+    }
+
+    server.join().unwrap();
+}

@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use metatron_config::{LogFormat as CfgLogFormat, LogLevel as CfgLogLevel, MetatronConfig};
 use metatron_core::{
-    HardwareProfile, JobId, JobPriority, MetatronError, NamespaceSpec, NsId, Result,
+    BitOpKind, HardwareProfile, JobId, JobPriority, MetatronError, NamespaceSpec, NsId, Result,
     configure_frontline_thread, configure_logistics_thread,
 };
 use metatron_engine::{
-    CoreShard, LeaseOutcome, NsRuntimeStats, QAckOutcome, QAckReq, QDlqEntry, QEnqueueOutcome,
-    QEnqueueReq, QLeasedJob, QStats, RateLimitOutcome, SnapshotItem, WriteOpts,
+    BitMaskOutcome, BitMaskParams, CoreShard, LeaseOutcome, NsRuntimeStats, QAckOutcome, QAckReq,
+    QDlqEntry, QEnqueueOutcome, QEnqueueReq, QLeasedJob, QStats, RateLimitOutcome, SnapshotItem,
+    WriteOpts,
 };
 use metatron_mem::MemoryPressureMonitor;
 use metatron_observability::{
@@ -141,6 +142,52 @@ pub enum ShardCommand {
         key: Vec<u8>,
         member: Vec<u8>,
     },
+    BitSet {
+        ns_id: NsId,
+        key: Vec<u8>,
+        bit_offset: u64,
+        value: bool,
+        ttl_ms: u64,
+        pinned: bool,
+    },
+    BitGet {
+        ns_id: NsId,
+        key: Vec<u8>,
+        bit_offset: u64,
+    },
+    BitCount {
+        ns_id: NsId,
+        key: Vec<u8>,
+        start_byte: i64,
+        end_byte: i64,
+    },
+    BitPos {
+        ns_id: NsId,
+        key: Vec<u8>,
+        bit: bool,
+        start_byte: i64,
+        end_byte: i64,
+    },
+    BitMask {
+        ns_id: NsId,
+        key: Vec<u8>,
+        byte_offset: u32,
+        op: BitOpKind,
+        mask: Vec<u8>,
+        ttl_ms: u64,
+        pinned: bool,
+    },
+    BitRawGetBatch {
+        ns_id: NsId,
+        keys: Vec<Vec<u8>>,
+    },
+    BitStoreRaw {
+        ns_id: NsId,
+        key: Vec<u8>,
+        bytes: Vec<u8>,
+        ttl_ms: u64,
+        pinned: bool,
+    },
     QEnqueue {
         ns_id: NsId,
         queue: String,
@@ -203,6 +250,14 @@ pub enum ShardResponse {
     RateLimit(RateLimitOutcome),
     Lease(LeaseOutcome),
     ZRange(Vec<(Vec<u8>, f64)>),
+    BitCount(u64),
+    BitPos(Option<u64>),
+    BitMask(BitMaskOutcome),
+    BitRawBatch(Vec<Vec<u8>>),
+    BitStore {
+        byte_len: u64,
+        popcount: u64,
+    },
     QEnqueue(QEnqueueOutcome),
     QLeaseJob(Option<QLeasedJob>),
     QAck(QAckOutcome),
@@ -801,6 +856,82 @@ fn execute_command<P: OpProbe>(
         ShardCommand::ZRem { ns_id, key, member } => Ok(ShardResponse::Bool(
             shard.zrem(ns_id, &key, &member, probe)?,
         )),
+        ShardCommand::BitSet {
+            ns_id,
+            key,
+            bit_offset,
+            value,
+            ttl_ms,
+            pinned,
+        } => Ok(ShardResponse::Bool(shard.bit_set(
+            ns_id,
+            &key,
+            bit_offset,
+            value,
+            WriteOpts { ttl_ms, pinned },
+            probe,
+        )?)),
+        ShardCommand::BitGet {
+            ns_id,
+            key,
+            bit_offset,
+        } => Ok(ShardResponse::Bool(
+            shard.bit_get(ns_id, &key, bit_offset, probe)?,
+        )),
+        ShardCommand::BitCount {
+            ns_id,
+            key,
+            start_byte,
+            end_byte,
+        } => Ok(ShardResponse::BitCount(
+            shard.bit_count(ns_id, &key, start_byte, end_byte, probe)?,
+        )),
+        ShardCommand::BitPos {
+            ns_id,
+            key,
+            bit,
+            start_byte,
+            end_byte,
+        } => Ok(ShardResponse::BitPos(
+            shard.bit_pos(ns_id, &key, bit, start_byte, end_byte, probe)?,
+        )),
+        ShardCommand::BitMask {
+            ns_id,
+            key,
+            byte_offset,
+            op,
+            mask,
+            ttl_ms,
+            pinned,
+        } => Ok(ShardResponse::BitMask(shard.bit_mask(
+            ns_id,
+            &key,
+            BitMaskParams {
+                byte_offset,
+                op,
+                mask: &mask,
+                opts: WriteOpts { ttl_ms, pinned },
+            },
+            probe,
+        )?)),
+        ShardCommand::BitRawGetBatch { ns_id, keys } => {
+            let mut out = Vec::with_capacity(keys.len());
+            for key in &keys {
+                out.push(shard.bit_raw_get(ns_id, key, probe)?);
+            }
+            Ok(ShardResponse::BitRawBatch(out))
+        }
+        ShardCommand::BitStoreRaw {
+            ns_id,
+            key,
+            bytes,
+            ttl_ms,
+            pinned,
+        } => {
+            let (byte_len, popcount) =
+                shard.bit_store_raw(ns_id, &key, &bytes, WriteOpts { ttl_ms, pinned }, probe)?;
+            Ok(ShardResponse::BitStore { byte_len, popcount })
+        }
         ShardCommand::QEnqueue {
             ns_id,
             queue,

@@ -26,6 +26,7 @@ System/cgroup RAM is partitioned into three distinct budgets:
 - **`ShardTable`**: Open-addressing 16-slot control groups probed via SSE2 `_mm_cmpeq_epi8` + `_mm_movemask_epi8`. Each `TableSlot` is `24` bytes (`ns_id`, `tag_flags`, `key_len`, packed 64-bit `SlabHandle` with 16-bit ABA generation, and `expire_ms`). Incremental resizing migrates 4 groups per write when load exceeds `87.5%`.
 - **`SlabArena`**: 12 size classes (`32B..64KiB`) on `64KiB` `mmap` pages with a 2-level `u64` free-bitmap (`tzcnt`). Keys and values are co-located contiguously inside a single slot. Empty pages are reclaimed via `madvise(MADV_DONTNEED)`.
 - **`HierarchicalTimingWheel`**: 5 power-of-2 levels at `1 ms` base tick (`8+6+6+6+6 = 32` bits = 512 slots covering `49.71` days + overflow bucket). Uses `CoreClock` with division-free reciprocal `ns -> ms` conversion.
+- **Flat Bitmask / Bitmap (`EntryKind::Bitmap`)**: Contiguous little-endian bit arrays stored directly inside `SlabArena` (up to `4_000_000` bytes / `32_000_000` bits per key, bounded against accidental OOM). Supports `BIT_SET`, `BIT_GET`, `BIT_COUNT` (word-wise `u64::count_ones` / `POPCNT`), `BIT_POS` (`u64::trailing_zeros` / `TZCNT`), atomic single-key `BIT_MASK` (`AND`/`OR`/`XOR`/`NOT`/`ANDNOT` with in-place mutation when within current slab length), and multi-core fan-out `BIT_OP` returning both `byte_len` and `popcount`.
 
 ## 3. Work Queue & Cache Synergy
 

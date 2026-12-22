@@ -1192,3 +1192,217 @@ fn durable_wal_crash_and_backup_parity() {
         .unwrap();
     assert!(post_lease_bak.acquired && post_lease_bak.fencing_token > 0);
 }
+
+#[test]
+fn bitmask_oracle_ttl_wal_and_backup_parity() {
+    use metatron_core::BitOpKind;
+    use metatron_engine::{BitMaskParams, eval_bitop};
+
+    let mut rng = SimRng::new(0xB17A_A506);
+    let tmp = TempDirGuard::new("bitmask_dst");
+    let wal_dir = tmp.0.join("wal");
+    let backup_path = tmp.0.join("bitmask.mtrb");
+
+    let start_ms = 20_000u64;
+    let total_ram = 16 * 1024 * 1024;
+    let ns = NsId(9);
+
+    let writer = WalWriter::open(&wal_dir, 0, IoPath::Posix, 64 * 1024, 32 * 1024).unwrap();
+    let mut shard = SimHarness::new_shard(total_ram, start_ms, Some(writer));
+    shard
+        .register_namespace(SimHarness::make_ns(
+            9,
+            NamespaceMode::Durable,
+            8 * 1024 * 1024,
+            120_000,
+        ))
+        .unwrap();
+
+    let mut p = NoopProbe;
+    let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let keys: Vec<Vec<u8>> = (0..12).map(|i| format!("bm:{i:02}").into_bytes()).collect();
+
+    for step in 0..400usize {
+        if step % 40 == 0 {
+            shard.advance_manual_clock(rng.range_u64(1, 10));
+            shard.tick();
+        }
+        let roll = rng.next_usize(100);
+        if roll < 45 {
+            let k = &keys[rng.next_usize(keys.len())];
+            let bit = rng.range_u64(0, 2047);
+            let val = rng.gen_bool(55);
+            let old = shard
+                .bit_set(
+                    ns,
+                    k,
+                    bit,
+                    val,
+                    WriteOpts {
+                        ttl_ms: 120_000,
+                        pinned: false,
+                    },
+                    &mut p,
+                )
+                .unwrap();
+
+            let entry = oracle.entry(k.clone()).or_default();
+            let byte_idx = (bit / 8) as usize;
+            let mask = 1u8 << (bit & 7);
+            let exp_old = entry.get(byte_idx).is_some_and(|b| (b & mask) != 0);
+            assert_eq!(old, exp_old);
+            if entry.len() <= byte_idx {
+                entry.resize(byte_idx + 1, 0);
+            }
+            if val {
+                entry[byte_idx] |= mask;
+            } else {
+                entry[byte_idx] &= !mask;
+            }
+        } else if roll < 80 {
+            let k = &keys[rng.next_usize(keys.len())];
+            let byte_off = rng.range_u64(0, 128) as u32;
+            let mask_len = rng.range_u64(1, 24) as usize;
+            let mask_bytes = rng.next_bytes(mask_len);
+            let ops = [
+                BitOpKind::And,
+                BitOpKind::Or,
+                BitOpKind::Xor,
+                BitOpKind::Not,
+                BitOpKind::AndNot,
+            ];
+            let op = ops[rng.next_usize(ops.len())];
+            let out = shard
+                .bit_mask(
+                    ns,
+                    k,
+                    BitMaskParams {
+                        byte_offset: byte_off,
+                        op,
+                        mask: &mask_bytes,
+                        opts: WriteOpts {
+                            ttl_ms: 120_000,
+                            pinned: false,
+                        },
+                    },
+                    &mut p,
+                )
+                .unwrap();
+
+            let entry = oracle.entry(k.clone()).or_default();
+            let start = byte_off as usize;
+            let end = start + mask_len;
+            if entry.len() < end {
+                entry.resize(end, 0);
+            }
+            let exp_prev = entry[start..end].to_vec();
+            for (dst, &mb) in entry[start..end].iter_mut().zip(mask_bytes.iter()) {
+                *dst = match op {
+                    BitOpKind::And => *dst & mb,
+                    BitOpKind::Or => *dst | mb,
+                    BitOpKind::Xor => *dst ^ mb,
+                    BitOpKind::Not => !*dst,
+                    BitOpKind::AndNot => *dst & !mb,
+                };
+            }
+            let exp_cur = entry[start..end].to_vec();
+            let exp_pop: u64 = entry.iter().map(|b| u64::from(b.count_ones())).sum();
+            assert_eq!(out.previous, exp_prev);
+            assert_eq!(out.current, exp_cur);
+            assert_eq!(out.popcount, exp_pop);
+        } else {
+            let dst = &keys[rng.next_usize(keys.len())];
+            let k1 = &keys[rng.next_usize(keys.len())];
+            let k2 = &keys[rng.next_usize(keys.len())];
+            let ops = [
+                BitOpKind::And,
+                BitOpKind::Or,
+                BitOpKind::Xor,
+                BitOpKind::AndNot,
+            ];
+            let op = ops[rng.next_usize(ops.len())];
+
+            let s1 = shard.bit_raw_get(ns, k1, &mut p).unwrap();
+            let s2 = shard.bit_raw_get(ns, k2, &mut p).unwrap();
+            let res = eval_bitop(op, &[&s1, &s2]).unwrap();
+            let (byte_len, pop) = shard
+                .bit_store_raw(
+                    ns,
+                    dst,
+                    &res,
+                    WriteOpts {
+                        ttl_ms: 120_000,
+                        pinned: false,
+                    },
+                    &mut p,
+                )
+                .unwrap();
+
+            let o1 = oracle.get(k1).cloned().unwrap_or_default();
+            let o2 = oracle.get(k2).cloned().unwrap_or_default();
+            let max_len = o1.len().max(o2.len());
+            let mut exp = vec![0u8; max_len];
+            for (i, dst_byte) in exp.iter_mut().enumerate().take(max_len) {
+                let b1 = o1.get(i).copied().unwrap_or(0);
+                let b2 = o2.get(i).copied().unwrap_or(0);
+                *dst_byte = match op {
+                    BitOpKind::And => b1 & b2,
+                    BitOpKind::Or => b1 | b2,
+                    BitOpKind::Xor => b1 ^ b2,
+                    BitOpKind::AndNot => b1 & !b2,
+                    BitOpKind::Not => !b1,
+                };
+            }
+            let exp_pop: u64 = exp.iter().map(|b| u64::from(b.count_ones())).sum();
+            assert_eq!(byte_len, exp.len() as u64);
+            assert_eq!(pop, exp_pop);
+            oracle.insert(dst.clone(), exp);
+        }
+    }
+
+    for (k, exp) in &oracle {
+        let exp_pop: u64 = exp.iter().map(|b| u64::from(b.count_ones())).sum();
+        assert_eq!(shard.bit_count(ns, k, 0, -1, &mut p).unwrap(), exp_pop);
+        let exp_pos1 = exp.iter().enumerate().find_map(|(bi, &byte)| {
+            if byte != 0 {
+                Some((bi as u64) * 8 + u64::from(byte.trailing_zeros()))
+            } else {
+                None
+            }
+        });
+        assert_eq!(shard.bit_pos(ns, k, true, 0, -1, &mut p).unwrap(), exp_pos1);
+        for probe_bit in [0u64, 7, 8, 63, 64, 129, 1024] {
+            let bi = (probe_bit / 8) as usize;
+            let exp_bit = exp
+                .get(bi)
+                .is_some_and(|b| (b & (1u8 << (probe_bit & 7))) != 0);
+            assert_eq!(shard.bit_get(ns, k, probe_bit, &mut p).unwrap(), exp_bit);
+        }
+    }
+
+    shard.wal_flush().unwrap();
+    let end_ms = shard.now_ms();
+    let canonical = SimHarness::canonical_snapshot(&shard, None);
+    let backup_cfg = BackupChunkConfig {
+        chunk_size_bytes: 2048,
+        chunk_timeout_ms: 10_000,
+        zstd_level: 3,
+    };
+    write_local_backup(
+        &backup_path,
+        &[(0u16, shard.export_snapshot(None))],
+        &backup_cfg,
+    )
+    .unwrap();
+    drop(shard);
+
+    let (_, records) = replay_dir(&wal_dir).unwrap();
+    let mut wal_shard = SimHarness::new_shard(total_ram, end_ms, None);
+    wal_shard.replay_wal(&records).unwrap();
+    assert_eq!(SimHarness::canonical_snapshot(&wal_shard, None), canonical);
+
+    let restored = read_local_backup(&backup_path, None).unwrap();
+    let mut bak_shard = SimHarness::new_shard(total_ram, end_ms, None);
+    bak_shard.import_snapshot(&restored).unwrap();
+    assert_eq!(SimHarness::canonical_snapshot(&bak_shard, None), canonical);
+}

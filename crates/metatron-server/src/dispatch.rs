@@ -16,20 +16,21 @@ use metatron_core::{
     MetatronError, MtrOp, NamespaceSpec, NsId, PermMask, Result, SYSTEM_NS_ID, route_key_core,
     route_queue_core,
 };
-use metatron_engine::SnapshotItem;
+use metatron_engine::{SnapshotItem, eval_bitop};
 use metatron_identity::{AuthSession, IdentityStore, SecretSealer, require_perm};
 use metatron_mem::MemoryPressureMonitor;
 use metatron_observability::{
     ActiveOpProbe, AnalyzeReport, MetricsRegistry, PmuMode, SlowQueryRing,
 };
 use metatron_wire::{
-    AuthReq, AuthResp, BackupRunReq, BoolResp, CasReq, CasResp, ErrResp, HDelReq, HGetReq, HSetReq,
-    IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MGetReq,
-    MGetResp, MSetReq, MtrFrame, MtrHeader, NsCreateReq, NsDropReq, NsListResp, NsStatsResp,
-    QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq,
-    QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq,
-    RateLimitResp, RestoreRunReq, SetReq, TouchReq, TtlResp, UserGrantReq, UserRevokeReq,
-    ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
+    AuthReq, AuthResp, BackupRunReq, BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp,
+    BitOpReq, BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ErrResp,
+    HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq,
+    LeaseRenewReq, LeaseResp, MGetReq, MGetResp, MSetReq, MtrFrame, MtrHeader, NsCreateReq,
+    NsDropReq, NsListResp, NsStatsResp, QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp,
+    QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq,
+    QStatsResp, RateLimitReq, RateLimitResp, RestoreRunReq, SetReq, TouchReq, TtlResp,
+    UserGrantReq, UserRevokeReq, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
 };
 
 use crate::catalog::NsCatalog;
@@ -1138,6 +1139,273 @@ fn dispatch_inner(
                 is_error: false,
             })
         }
+        MtrOp::BitSet => {
+            let req = BitSetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            let owner = route_key_core(req_ns, &req.key, n_shards);
+            let preview = req.key.clone();
+            let sr = state.shards[owner]
+                .call(
+                    ShardCommand::BitSet {
+                        ns_id: req_ns,
+                        key: req.key,
+                        bit_offset: req.bit_offset,
+                        value: req.value,
+                        ttl_ms: req.ttl_ms,
+                        pinned: req.pinned,
+                    },
+                    probe_kind,
+                )
+                .map_err(|e| (e, owner, preview.clone()))?;
+            let ShardResponse::Bool(prev) = sr.result.map_err(|e| (e, owner, preview.clone()))?
+            else {
+                return Err((unexpected_resp(), owner, preview));
+            };
+            let payload = BoolResp {
+                ok: prev,
+                analyze_bytes: encode_analyze(sr.analyze),
+            }
+            .encode()
+            .map_err(|e| (e, owner, preview.clone()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: owner,
+                key_preview: preview,
+                is_error: false,
+            })
+        }
+        MtrOp::BitGet => {
+            let req = BitGetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            let owner = route_key_core(req_ns, &req.key, n_shards);
+            let preview = req.key.clone();
+            let sr = state.shards[owner]
+                .call(
+                    ShardCommand::BitGet {
+                        ns_id: req_ns,
+                        key: req.key,
+                        bit_offset: req.bit_offset,
+                    },
+                    probe_kind,
+                )
+                .map_err(|e| (e, owner, preview.clone()))?;
+            let ShardResponse::Bool(bit) = sr.result.map_err(|e| (e, owner, preview.clone()))?
+            else {
+                return Err((unexpected_resp(), owner, preview));
+            };
+            let payload = BoolResp {
+                ok: bit,
+                analyze_bytes: encode_analyze(sr.analyze),
+            }
+            .encode()
+            .map_err(|e| (e, owner, preview.clone()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: owner,
+                key_preview: preview,
+                is_error: false,
+            })
+        }
+        MtrOp::BitCount => {
+            let req = BitCountReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            let owner = route_key_core(req_ns, &req.key, n_shards);
+            let preview = req.key.clone();
+            let sr = state.shards[owner]
+                .call(
+                    ShardCommand::BitCount {
+                        ns_id: req_ns,
+                        key: req.key,
+                        start_byte: req.start_byte,
+                        end_byte: req.end_byte,
+                    },
+                    probe_kind,
+                )
+                .map_err(|e| (e, owner, preview.clone()))?;
+            let ShardResponse::BitCount(count) =
+                sr.result.map_err(|e| (e, owner, preview.clone()))?
+            else {
+                return Err((unexpected_resp(), owner, preview));
+            };
+            let payload = BitCountResp {
+                count,
+                analyze_bytes: encode_analyze(sr.analyze),
+            }
+            .encode()
+            .map_err(|e| (e, owner, preview.clone()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: owner,
+                key_preview: preview,
+                is_error: false,
+            })
+        }
+        MtrOp::BitPos => {
+            let req = BitPosReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            let owner = route_key_core(req_ns, &req.key, n_shards);
+            let preview = req.key.clone();
+            let sr = state.shards[owner]
+                .call(
+                    ShardCommand::BitPos {
+                        ns_id: req_ns,
+                        key: req.key,
+                        bit: req.bit,
+                        start_byte: req.start_byte,
+                        end_byte: req.end_byte,
+                    },
+                    probe_kind,
+                )
+                .map_err(|e| (e, owner, preview.clone()))?;
+            let ShardResponse::BitPos(pos) = sr.result.map_err(|e| (e, owner, preview.clone()))?
+            else {
+                return Err((unexpected_resp(), owner, preview));
+            };
+            let payload = BitPosResp {
+                pos: pos.map_or(-1, |v| v as i64),
+                analyze_bytes: encode_analyze(sr.analyze),
+            }
+            .encode()
+            .map_err(|e| (e, owner, preview.clone()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: owner,
+                key_preview: preview,
+                is_error: false,
+            })
+        }
+        MtrOp::BitMask => {
+            let req = BitMaskReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            let owner = route_key_core(req_ns, &req.key, n_shards);
+            let preview = req.key.clone();
+            let sr = state.shards[owner]
+                .call(
+                    ShardCommand::BitMask {
+                        ns_id: req_ns,
+                        key: req.key,
+                        byte_offset: req.byte_offset,
+                        op: req.op,
+                        mask: req.mask,
+                        ttl_ms: req.ttl_ms,
+                        pinned: req.pinned,
+                    },
+                    probe_kind,
+                )
+                .map_err(|e| (e, owner, preview.clone()))?;
+            let ShardResponse::BitMask(out) = sr.result.map_err(|e| (e, owner, preview.clone()))?
+            else {
+                return Err((unexpected_resp(), owner, preview));
+            };
+            let payload = BitMaskResp {
+                previous: out.previous,
+                current: out.current,
+                popcount: out.popcount,
+                analyze_bytes: encode_analyze(sr.analyze),
+            }
+            .encode()
+            .map_err(|e| (e, owner, preview.clone()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: owner,
+                key_preview: preview,
+                is_error: false,
+            })
+        }
+        MtrOp::BitOp => {
+            let req = BitOpReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            let dst_owner = route_key_core(req_ns, &req.dst_key, n_shards);
+            let preview = req.dst_key.clone();
+            let total = req.src_keys.len();
+            if total == 0 {
+                return Err((
+                    MetatronError::InvalidArgument("bitop requires at least one source key".into()),
+                    dst_owner,
+                    preview,
+                ));
+            }
+            let mut per_core: Vec<(Vec<usize>, Vec<Vec<u8>>)> =
+                (0..n_shards).map(|_| (Vec::new(), Vec::new())).collect();
+            for (idx, key) in req.src_keys.into_iter().enumerate() {
+                let owner = route_key_core(req_ns, &key, n_shards);
+                per_core[owner].0.push(idx);
+                per_core[owner].1.push(key);
+            }
+
+            let mut pending = Vec::new();
+            for (core_id, (indices, keys)) in per_core.into_iter().enumerate() {
+                if keys.is_empty() {
+                    continue;
+                }
+                let rx = state.shards[core_id]
+                    .submit(
+                        ShardCommand::BitRawGetBatch {
+                            ns_id: req_ns,
+                            keys,
+                        },
+                        probe_kind,
+                    )
+                    .map_err(|e| (e, core_id, preview.clone()))?;
+                pending.push((core_id, indices, rx));
+            }
+
+            let mut raw_sources: Vec<Vec<u8>> = vec![Vec::new(); total];
+            let mut merged: Option<AnalyzeReport> = None;
+            let mut cross_core = false;
+
+            for (core_id, indices, rx) in pending {
+                if core_id != dst_owner {
+                    cross_core = true;
+                }
+                let sr = rx.recv().map_err(|_| {
+                    (
+                        MetatronError::Busy(format!("shard {core_id} closed reply channel")),
+                        core_id,
+                        preview.clone(),
+                    )
+                })?;
+                let ShardResponse::BitRawBatch(batch) =
+                    sr.result.map_err(|e| (e, core_id, preview.clone()))?
+                else {
+                    return Err((unexpected_resp(), core_id, preview));
+                };
+                for (orig_idx, buf) in indices.into_iter().zip(batch) {
+                    raw_sources[orig_idx] = buf;
+                }
+                merge_analyze(&mut merged, sr.analyze, cross_core);
+            }
+
+            let refs: Vec<&[u8]> = raw_sources.iter().map(Vec::as_slice).collect();
+            let result_bytes =
+                eval_bitop(req.op, &refs).map_err(|e| (e, dst_owner, preview.clone()))?;
+            let sr = state.shards[dst_owner]
+                .call(
+                    ShardCommand::BitStoreRaw {
+                        ns_id: req_ns,
+                        key: req.dst_key,
+                        bytes: result_bytes,
+                        ttl_ms: req.ttl_ms,
+                        pinned: req.pinned,
+                    },
+                    probe_kind,
+                )
+                .map_err(|e| (e, dst_owner, preview.clone()))?;
+            let ShardResponse::BitStore { byte_len, popcount } =
+                sr.result.map_err(|e| (e, dst_owner, preview.clone()))?
+            else {
+                return Err((unexpected_resp(), dst_owner, preview));
+            };
+            merge_analyze(&mut merged, sr.analyze, cross_core);
+
+            let payload = BitOpResp {
+                byte_len,
+                popcount,
+                analyze_bytes: encode_analyze(merged),
+            }
+            .encode()
+            .map_err(|e| (e, dst_owner, preview.clone()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: dst_owner,
+                key_preview: preview,
+                is_error: false,
+            })
+        }
         MtrOp::QEnqueue => {
             let req = QEnqueueReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
@@ -1703,9 +1971,16 @@ fn required_perm_for_op(op: MtrOp) -> Result<PermMask> {
         | MtrOp::UserRevoke
         | MtrOp::SlowLog => Ok(PermMask::ADMIN),
         MtrOp::BackupRun | MtrOp::RestoreRun => Ok(PermMask::BACKUP),
-        MtrOp::NsStats | MtrOp::Get | MtrOp::MGet | MtrOp::Ttl | MtrOp::HGet | MtrOp::ZRange => {
-            Ok(PermMask::READ)
-        }
+        MtrOp::NsStats
+        | MtrOp::Get
+        | MtrOp::MGet
+        | MtrOp::Ttl
+        | MtrOp::HGet
+        | MtrOp::ZRange
+        | MtrOp::BitGet
+        | MtrOp::BitCount
+        | MtrOp::BitPos => Ok(PermMask::READ),
+        MtrOp::BitOp => Ok(PermMask::READ.union(PermMask::WRITE)),
         MtrOp::Set
         | MtrOp::MSet
         | MtrOp::Del
@@ -1719,7 +1994,9 @@ fn required_perm_for_op(op: MtrOp) -> Result<PermMask> {
         | MtrOp::HSet
         | MtrOp::HDel
         | MtrOp::ZAdd
-        | MtrOp::ZRem => Ok(PermMask::WRITE),
+        | MtrOp::ZRem
+        | MtrOp::BitSet
+        | MtrOp::BitMask => Ok(PermMask::WRITE),
         MtrOp::QEnqueue
         | MtrOp::QLeaseJob
         | MtrOp::QAck

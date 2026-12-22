@@ -616,6 +616,34 @@ impl CoreShard {
                         )));
                     }
                 }
+                WalOp::BitmapOp => {
+                    let sub = r.read_u8()?;
+                    if sub == 0 {
+                        let pinned = r.read_bool()?;
+                        let expire_ms = r.read_u64()?;
+                        let key = r.read_bytes_u16()?;
+                        let packed = r.read_bytes_u32()?;
+                        if self.namespaces.contains_key(&rec.ns_id)
+                            && (expire_ms == 0 || expire_ms > now_ms)
+                        {
+                            self.apply_cache_entry_direct(
+                                rec.ns_id,
+                                EntryKind::Bitmap,
+                                pinned,
+                                expire_ms,
+                                key,
+                                packed,
+                            )?;
+                        }
+                    } else if sub == 1 {
+                        let key = r.read_bytes_u16()?;
+                        self.remove_cache_entry_direct(rec.ns_id, key);
+                    } else {
+                        return Err(MetatronError::CorruptData(format!(
+                            "unknown wal bitmap sub-op: {sub}"
+                        )));
+                    }
+                }
                 WalOp::QEnqueue => {
                     let job_id = JobId(r.read_u64()?);
                     let priority = JobPriority::from_u8(r.read_u8()?)?;
@@ -926,6 +954,20 @@ pub(crate) fn encode_wal_kv_set(
     buf.extend_from_slice(&expire_ms.to_le_bytes());
     push_bytes_u16(buf, key);
     push_bytes_u32(buf, val);
+}
+
+pub(crate) fn encode_wal_bitmap_set(
+    buf: &mut Vec<u8>,
+    pinned: bool,
+    expire_ms: u64,
+    key: &[u8],
+    bytes: &[u8],
+) {
+    buf.push(0);
+    buf.push(u8::from(pinned));
+    buf.extend_from_slice(&expire_ms.to_le_bytes());
+    push_bytes_u16(buf, key);
+    push_bytes_u32(buf, bytes);
 }
 
 pub(crate) fn encode_wal_kv_del(buf: &mut Vec<u8>, key: &[u8]) {

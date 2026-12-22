@@ -58,6 +58,17 @@ struct AckResult {
     bool cache_skipped_pressure;
 };
 
+struct BitMaskResult {
+    std::vector<uint8_t> previous;
+    std::vector<uint8_t> current;
+    uint64_t popcount;
+};
+
+struct BitOpResult {
+    uint64_t byte_len;
+    uint64_t popcount;
+};
+
 class Client {
 public:
     static Client connect(const std::string &addr) {
@@ -284,6 +295,80 @@ public:
         uint8_t ok = 0;
         check(mtr_q_nack(handle_, queue.c_str(), job_id, fencing_token, requeue_delay_ms, &ok));
         return ok != 0;
+    }
+
+    bool bit_set(
+        std::span<const uint8_t> key,
+        uint64_t bit_offset,
+        bool value,
+        uint64_t ttl_ms = 0,
+        bool pinned = false
+    ) {
+        MtrBitSetOpts opts{bit_offset, value ? uint8_t{1} : uint8_t{0}, ttl_ms, pinned ? uint8_t{1} : uint8_t{0}};
+        uint8_t prev = 0;
+        check(mtr_bit_set(handle_, key.data(), key.size(), &opts, &prev));
+        return prev != 0;
+    }
+
+    bool bit_get(std::span<const uint8_t> key, uint64_t bit_offset) {
+        uint8_t val = 0;
+        check(mtr_bit_get(handle_, key.data(), key.size(), bit_offset, &val));
+        return val != 0;
+    }
+
+    uint64_t bit_count(std::span<const uint8_t> key, int64_t start_byte = 0, int64_t end_byte = -1) {
+        uint64_t count = 0;
+        check(mtr_bit_count(handle_, key.data(), key.size(), start_byte, end_byte, &count));
+        return count;
+    }
+
+    std::optional<uint64_t> bit_pos(
+        std::span<const uint8_t> key,
+        bool bit,
+        int64_t start_byte = 0,
+        int64_t end_byte = -1
+    ) {
+        int64_t pos = -1;
+        check(mtr_bit_pos(handle_, key.data(), key.size(), bit ? 1 : 0, start_byte, end_byte, &pos));
+        if (pos < 0) return std::nullopt;
+        return static_cast<uint64_t>(pos);
+    }
+
+    BitMaskResult bit_mask(
+        std::span<const uint8_t> key,
+        uint32_t byte_offset,
+        uint8_t op,
+        std::span<const uint8_t> mask,
+        uint64_t ttl_ms = 0,
+        bool pinned = false
+    ) {
+        MtrBitMaskOpts opts{byte_offset, op, mask.data(), mask.size(), ttl_ms, pinned ? uint8_t{1} : uint8_t{0}};
+        MtrBitMaskResult raw{};
+        check(mtr_bit_mask(handle_, key.data(), key.size(), &opts, &raw));
+        BytesGuard prev_guard(raw.previous);
+        BytesGuard cur_guard(raw.current);
+        return BitMaskResult{prev_guard.to_vec(), cur_guard.to_vec(), raw.popcount};
+    }
+
+    BitOpResult bit_op(
+        uint8_t op,
+        std::span<const uint8_t> dst_key,
+        const std::vector<std::span<const uint8_t>> &src_keys,
+        uint64_t ttl_ms = 0,
+        bool pinned = false
+    ) {
+        std::vector<const uint8_t *> ptrs;
+        std::vector<size_t> lens;
+        ptrs.reserve(src_keys.size());
+        lens.reserve(src_keys.size());
+        for (const auto &k : src_keys) {
+            ptrs.push_back(k.data());
+            lens.push_back(k.size());
+        }
+        MtrBitOpOpts opts{op, ptrs.data(), lens.data(), src_keys.size(), ttl_ms, pinned ? uint8_t{1} : uint8_t{0}};
+        MtrBitOpResult raw{};
+        check(mtr_bit_op(handle_, dst_key.data(), dst_key.size(), &opts, &raw));
+        return BitOpResult{raw.byte_len, raw.popcount};
     }
 
     void set_analyze(bool enabled) { mtr_set_analyze(handle_, enabled ? 1 : 0); }

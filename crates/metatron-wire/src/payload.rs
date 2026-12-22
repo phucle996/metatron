@@ -1,6 +1,6 @@
 use metatron_core::{
-    JobId, JobPriority, MTR1_MAX_FRAME_LEN, MetatronError, NamespaceMode, NamespaceSpec, NsId,
-    PermMask, Result,
+    BitOpKind, JobId, JobPriority, MTR1_MAX_FRAME_LEN, MetatronError, NamespaceMode, NamespaceSpec,
+    NsId, PermMask, Result,
 };
 
 pub trait WirePayload: Sized {
@@ -1747,6 +1747,334 @@ impl WirePayload for QStatsResp {
             dlq,
             queue_ram_used,
             queue_ram_limit,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitSetReq {
+    pub key: Vec<u8>,
+    pub bit_offset: u64,
+    pub value: bool,
+    pub ttl_ms: u64,
+    pub pinned: bool,
+}
+
+impl WirePayload for BitSetReq {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_bytes(&self.key)?;
+        w.write_u64(self.bit_offset);
+        w.write_bool(self.value);
+        w.write_u64(self.ttl_ms);
+        w.write_bool(self.pinned);
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let key = r.read_bytes()?;
+        let bit_offset = r.read_u64()?;
+        let value = r.read_bool()?;
+        let ttl_ms = r.read_u64()?;
+        let pinned = r.read_bool()?;
+        r.finish()?;
+        Ok(Self {
+            key,
+            bit_offset,
+            value,
+            ttl_ms,
+            pinned,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitGetReq {
+    pub key: Vec<u8>,
+    pub bit_offset: u64,
+}
+
+impl WirePayload for BitGetReq {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_bytes(&self.key)?;
+        w.write_u64(self.bit_offset);
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let key = r.read_bytes()?;
+        let bit_offset = r.read_u64()?;
+        r.finish()?;
+        Ok(Self { key, bit_offset })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitCountReq {
+    pub key: Vec<u8>,
+    pub start_byte: i64,
+    pub end_byte: i64,
+}
+
+impl WirePayload for BitCountReq {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_bytes(&self.key)?;
+        w.write_i64(self.start_byte);
+        w.write_i64(self.end_byte);
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let key = r.read_bytes()?;
+        let start_byte = r.read_i64()?;
+        let end_byte = r.read_i64()?;
+        r.finish()?;
+        Ok(Self {
+            key,
+            start_byte,
+            end_byte,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitCountResp {
+    pub count: u64,
+    pub analyze_bytes: Option<Vec<u8>>,
+}
+
+impl WirePayload for BitCountResp {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_u64(self.count);
+        w.write_opt_bytes(self.analyze_bytes.as_deref())?;
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let count = r.read_u64()?;
+        let analyze_bytes = r.read_opt_bytes()?;
+        r.finish()?;
+        Ok(Self {
+            count,
+            analyze_bytes,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitPosReq {
+    pub key: Vec<u8>,
+    pub bit: bool,
+    pub start_byte: i64,
+    pub end_byte: i64,
+}
+
+impl WirePayload for BitPosReq {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_bytes(&self.key)?;
+        w.write_bool(self.bit);
+        w.write_i64(self.start_byte);
+        w.write_i64(self.end_byte);
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let key = r.read_bytes()?;
+        let bit = r.read_bool()?;
+        let start_byte = r.read_i64()?;
+        let end_byte = r.read_i64()?;
+        r.finish()?;
+        Ok(Self {
+            key,
+            bit,
+            start_byte,
+            end_byte,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitPosResp {
+    pub pos: i64,
+    pub analyze_bytes: Option<Vec<u8>>,
+}
+
+impl WirePayload for BitPosResp {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_i64(self.pos);
+        w.write_opt_bytes(self.analyze_bytes.as_deref())?;
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let pos = r.read_i64()?;
+        let analyze_bytes = r.read_opt_bytes()?;
+        r.finish()?;
+        Ok(Self { pos, analyze_bytes })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitMaskReq {
+    pub key: Vec<u8>,
+    pub byte_offset: u32,
+    pub op: BitOpKind,
+    pub mask: Vec<u8>,
+    pub ttl_ms: u64,
+    pub pinned: bool,
+}
+
+impl WirePayload for BitMaskReq {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_bytes(&self.key)?;
+        w.write_u32(self.byte_offset);
+        w.write_u8(self.op as u8);
+        w.write_bytes(&self.mask)?;
+        w.write_u64(self.ttl_ms);
+        w.write_bool(self.pinned);
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let key = r.read_bytes()?;
+        let byte_offset = r.read_u32()?;
+        let op = BitOpKind::from_u8(r.read_u8()?)?;
+        let mask = r.read_bytes()?;
+        let ttl_ms = r.read_u64()?;
+        let pinned = r.read_bool()?;
+        r.finish()?;
+        Ok(Self {
+            key,
+            byte_offset,
+            op,
+            mask,
+            ttl_ms,
+            pinned,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitMaskResp {
+    pub previous: Vec<u8>,
+    pub current: Vec<u8>,
+    pub popcount: u64,
+    pub analyze_bytes: Option<Vec<u8>>,
+}
+
+impl WirePayload for BitMaskResp {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_bytes(&self.previous)?;
+        w.write_bytes(&self.current)?;
+        w.write_u64(self.popcount);
+        w.write_opt_bytes(self.analyze_bytes.as_deref())?;
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let previous = r.read_bytes()?;
+        let current = r.read_bytes()?;
+        let popcount = r.read_u64()?;
+        let analyze_bytes = r.read_opt_bytes()?;
+        r.finish()?;
+        Ok(Self {
+            previous,
+            current,
+            popcount,
+            analyze_bytes,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitOpReq {
+    pub op: BitOpKind,
+    pub dst_key: Vec<u8>,
+    pub src_keys: Vec<Vec<u8>>,
+    pub ttl_ms: u64,
+    pub pinned: bool,
+}
+
+impl WirePayload for BitOpReq {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_u8(self.op as u8);
+        w.write_bytes(&self.dst_key)?;
+        w.write_len(self.src_keys.len())?;
+        for k in &self.src_keys {
+            w.write_bytes(k)?;
+        }
+        w.write_u64(self.ttl_ms);
+        w.write_bool(self.pinned);
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let op = BitOpKind::from_u8(r.read_u8()?)?;
+        let dst_key = r.read_bytes()?;
+        let count = r.read_u32()? as usize;
+        if count > MTR1_MAX_FRAME_LEN / 4 {
+            return Err(MetatronError::Protocol("too many bitop source keys".into()));
+        }
+        let mut src_keys = Vec::with_capacity(count);
+        for _ in 0..count {
+            src_keys.push(r.read_bytes()?);
+        }
+        let ttl_ms = r.read_u64()?;
+        let pinned = r.read_bool()?;
+        r.finish()?;
+        Ok(Self {
+            op,
+            dst_key,
+            src_keys,
+            ttl_ms,
+            pinned,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitOpResp {
+    pub byte_len: u64,
+    pub popcount: u64,
+    pub analyze_bytes: Option<Vec<u8>>,
+}
+
+impl WirePayload for BitOpResp {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_u64(self.byte_len);
+        w.write_u64(self.popcount);
+        w.write_opt_bytes(self.analyze_bytes.as_deref())?;
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let byte_len = r.read_u64()?;
+        let popcount = r.read_u64()?;
+        let analyze_bytes = r.read_opt_bytes()?;
+        r.finish()?;
+        Ok(Self {
+            byte_len,
+            popcount,
+            analyze_bytes,
         })
     }
 }

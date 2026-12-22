@@ -49,6 +49,25 @@ type AckResult struct {
 	CacheSkippedPressure bool
 }
 
+const (
+	BitOpAnd    uint8 = C.MTR_BITOP_AND
+	BitOpOr     uint8 = C.MTR_BITOP_OR
+	BitOpXor    uint8 = C.MTR_BITOP_XOR
+	BitOpNot    uint8 = C.MTR_BITOP_NOT
+	BitOpAndNot uint8 = C.MTR_BITOP_ANDNOT
+)
+
+type BitMaskResult struct {
+	Previous []byte
+	Current  []byte
+	Popcount uint64
+}
+
+type BitOpResult struct {
+	ByteLen  uint64
+	Popcount uint64
+}
+
 type Client struct {
 	h *C.MetatronHandle
 }
@@ -335,6 +354,151 @@ func (c *Client) QNack(queue string, jobID, fencingToken, requeueDelayMs uint64)
 		return false, c.err(rc)
 	}
 	return ok != 0, nil
+}
+
+func (c *Client) BitSet(key []byte, bitOffset uint64, value bool, ttlMs uint64, pinned bool) (bool, error) {
+	kp, kl := bytePtr(key)
+	var v, p C.uint8_t
+	if value {
+		v = 1
+	}
+	if pinned {
+		p = 1
+	}
+	opts := C.MtrBitSetOpts{
+		bit_offset: C.uint64_t(bitOffset),
+		value:      v,
+		ttl_ms:     C.uint64_t(ttlMs),
+		pinned:     p,
+	}
+	var prev C.uint8_t
+	rc := C.mtr_bit_set(c.h, kp, kl, &opts, &prev)
+	if rc != C.MTR_OK {
+		return false, c.err(rc)
+	}
+	return prev != 0, nil
+}
+
+func (c *Client) BitGet(key []byte, bitOffset uint64) (bool, error) {
+	kp, kl := bytePtr(key)
+	var val C.uint8_t
+	rc := C.mtr_bit_get(c.h, kp, kl, C.uint64_t(bitOffset), &val)
+	if rc != C.MTR_OK {
+		return false, c.err(rc)
+	}
+	return val != 0, nil
+}
+
+func (c *Client) BitCount(key []byte, startByte, endByte int64) (uint64, error) {
+	kp, kl := bytePtr(key)
+	var count C.uint64_t
+	rc := C.mtr_bit_count(c.h, kp, kl, C.int64_t(startByte), C.int64_t(endByte), &count)
+	if rc != C.MTR_OK {
+		return 0, c.err(rc)
+	}
+	return uint64(count), nil
+}
+
+func (c *Client) BitPos(key []byte, bit bool, startByte, endByte int64) (int64, error) {
+	kp, kl := bytePtr(key)
+	var b C.uint8_t
+	if bit {
+		b = 1
+	}
+	var pos C.int64_t
+	rc := C.mtr_bit_pos(c.h, kp, kl, b, C.int64_t(startByte), C.int64_t(endByte), &pos)
+	if rc != C.MTR_OK {
+		return -1, c.err(rc)
+	}
+	return int64(pos), nil
+}
+
+func (c *Client) BitMask(key []byte, byteOffset uint32, op uint8, mask []byte, ttlMs uint64, pinned bool) (BitMaskResult, error) {
+	kp, kl := bytePtr(key)
+	var p C.uint8_t
+	if pinned {
+		p = 1
+	}
+	var cMask unsafe.Pointer
+	if len(mask) > 0 {
+		cMask = C.CBytes(mask)
+		defer C.free(cMask)
+	}
+	opts := C.MtrBitMaskOpts{
+		byte_offset: C.uint32_t(byteOffset),
+		op:          C.uint8_t(op),
+		mask_ptr:    (*C.uint8_t)(cMask),
+		mask_len:    C.size_t(len(mask)),
+		ttl_ms:      C.uint64_t(ttlMs),
+		pinned:      p,
+	}
+	var raw C.MtrBitMaskResult
+	rc := C.mtr_bit_mask(c.h, kp, kl, &opts, &raw)
+	if rc != C.MTR_OK {
+		return BitMaskResult{}, c.err(rc)
+	}
+	return BitMaskResult{
+		Previous: copyAndFree(raw.previous),
+		Current:  copyAndFree(raw.current),
+		Popcount: uint64(raw.popcount),
+	}, nil
+}
+
+func (c *Client) BitOp(op uint8, dstKey []byte, srcKeys [][]byte, ttlMs uint64, pinned bool) (BitOpResult, error) {
+	dp, dl := bytePtr(dstKey)
+	var p C.uint8_t
+	if pinned {
+		p = 1
+	}
+	n := len(srcKeys)
+	var ptrsMem unsafe.Pointer
+	var lensMem unsafe.Pointer
+	cKeys := make([]unsafe.Pointer, 0, n)
+	defer func() {
+		for _, ptr := range cKeys {
+			C.free(ptr)
+		}
+		if ptrsMem != nil {
+			C.free(ptrsMem)
+		}
+		if lensMem != nil {
+			C.free(lensMem)
+		}
+	}()
+	if n > 0 {
+		ptrsMem = C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof((*C.uint8_t)(nil))))
+		lensMem = C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof(C.size_t(0))))
+		ptrsSlice := unsafe.Slice((**C.uint8_t)(ptrsMem), n)
+		lensSlice := unsafe.Slice((*C.size_t)(lensMem), n)
+		for i, k := range srcKeys {
+			if len(k) > 0 {
+				ck := C.CBytes(k)
+				cKeys = append(cKeys, ck)
+				ptrsSlice[i] = (*C.uint8_t)(ck)
+				lensSlice[i] = C.size_t(len(k))
+			} else {
+				ptrsSlice[i] = nil
+				lensSlice[i] = 0
+			}
+		}
+	}
+	opts := C.MtrBitOpOpts{
+		op:        C.uint8_t(op),
+		src_ptrs:  (**C.uint8_t)(ptrsMem),
+		src_lens:  (*C.size_t)(lensMem),
+		src_count: C.size_t(n),
+		ttl_ms:    C.uint64_t(ttlMs),
+		pinned:    p,
+	}
+	var raw C.MtrBitOpResult
+	rc := C.mtr_bit_op(c.h, dp, dl, &opts, &raw)
+	if rc != C.MTR_OK {
+		return BitOpResult{}, c.err(rc)
+	}
+	return BitOpResult{
+		ByteLen:  uint64(raw.byte_len),
+		Popcount: uint64(raw.popcount),
+	}, nil
 }
 
 func (c *Client) SetAnalyze(enabled bool) {

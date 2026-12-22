@@ -4,8 +4,8 @@ use std::ptr;
 
 use crate::client::MetatronClient;
 use crate::error::Error;
-use crate::payload::{QAckReq, QEnqueueReq};
-use crate::wire::JobPriority;
+use crate::payload::{BitMaskReq, BitOpReq, QAckReq, QEnqueueReq};
+use crate::wire::{BitOpKind, JobPriority};
 
 pub const MTR_OK: i32 = 0;
 pub const MTR_ERR_INVALID_ARG: i32 = -400;
@@ -133,6 +133,52 @@ pub struct MtrAckOpts {
 pub struct MtrAckResult {
     pub ok: u8,
     pub cache_skipped_pressure: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MtrBitSetOpts {
+    pub bit_offset: u64,
+    pub value: u8,
+    pub ttl_ms: u64,
+    pub pinned: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MtrBitMaskOpts {
+    pub byte_offset: u32,
+    pub op: u8,
+    pub mask_ptr: *const u8,
+    pub mask_len: usize,
+    pub ttl_ms: u64,
+    pub pinned: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MtrBitMaskResult {
+    pub previous: MtrBytes,
+    pub current: MtrBytes,
+    pub popcount: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MtrBitOpOpts {
+    pub op: u8,
+    pub src_ptrs: *const *const u8,
+    pub src_lens: *const usize,
+    pub src_count: usize,
+    pub ttl_ms: u64,
+    pub pinned: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MtrBitOpResult {
+    pub byte_len: u64,
+    pub popcount: u64,
 }
 
 fn sanitize_cstring(msg: &str) -> CString {
@@ -890,6 +936,293 @@ pub unsafe extern "C" fn mtr_q_nack(
             if !out_ok.is_null() {
                 // SAFETY: Caller provided a writable pointer.
                 unsafe { *out_ok = u8::from(ok) };
+            }
+            MTR_OK
+        }
+        Err(e) => set_handle_error(handle, &e),
+    }
+}
+
+/// # Safety
+/// `h` must be a valid handle; `key` (`key_len` bytes) and `opts` must be readable; non-null `out_prev` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_bit_set(
+    h: *mut MetatronHandle,
+    key: *const u8,
+    key_len: usize,
+    opts: *const MtrBitSetOpts,
+    out_prev: *mut u8,
+) -> i32 {
+    // SAFETY: Validated inside `handle_mut`.
+    let handle = match unsafe { handle_mut(h) } {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    clear_handle_error(handle);
+    if opts.is_null() {
+        return set_handle_error(handle, &Error::InvalidArgument("null opts".into()));
+    }
+    // SAFETY: Validated inside `bytes_arg`.
+    let key_slice = match unsafe { bytes_arg(key, key_len, "key") } {
+        Ok(s) => s,
+        Err(e) => return set_handle_error(handle, &e),
+    };
+    // SAFETY: Non-null `opts` checked above.
+    let opts_ref = unsafe { &*opts };
+    match handle.client.bit_set(
+        key_slice,
+        opts_ref.bit_offset,
+        opts_ref.value != 0,
+        opts_ref.ttl_ms,
+        opts_ref.pinned != 0,
+    ) {
+        Ok(prev) => {
+            if !out_prev.is_null() {
+                // SAFETY: Caller provided a writable pointer.
+                unsafe { *out_prev = u8::from(prev) };
+            }
+            MTR_OK
+        }
+        Err(e) => set_handle_error(handle, &e),
+    }
+}
+
+/// # Safety
+/// `h` must be a valid handle; `key` (`key_len` bytes) must be readable; `out_val` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_bit_get(
+    h: *mut MetatronHandle,
+    key: *const u8,
+    key_len: usize,
+    bit_offset: u64,
+    out_val: *mut u8,
+) -> i32 {
+    // SAFETY: Validated inside `handle_mut`.
+    let handle = match unsafe { handle_mut(h) } {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    clear_handle_error(handle);
+    if out_val.is_null() {
+        return set_handle_error(handle, &Error::InvalidArgument("null out_val".into()));
+    }
+    // SAFETY: Validated inside `bytes_arg`.
+    let key_slice = match unsafe { bytes_arg(key, key_len, "key") } {
+        Ok(s) => s,
+        Err(e) => return set_handle_error(handle, &e),
+    };
+    match handle.client.bit_get(key_slice, bit_offset) {
+        Ok(val) => {
+            // SAFETY: Non-null `out_val` checked above.
+            unsafe { *out_val = u8::from(val) };
+            MTR_OK
+        }
+        Err(e) => set_handle_error(handle, &e),
+    }
+}
+
+/// # Safety
+/// `h` must be a valid handle; `key` (`key_len` bytes) must be readable; `out_count` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_bit_count(
+    h: *mut MetatronHandle,
+    key: *const u8,
+    key_len: usize,
+    start_byte: i64,
+    end_byte: i64,
+    out_count: *mut u64,
+) -> i32 {
+    // SAFETY: Validated inside `handle_mut`.
+    let handle = match unsafe { handle_mut(h) } {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    clear_handle_error(handle);
+    if out_count.is_null() {
+        return set_handle_error(handle, &Error::InvalidArgument("null out_count".into()));
+    }
+    // SAFETY: Validated inside `bytes_arg`.
+    let key_slice = match unsafe { bytes_arg(key, key_len, "key") } {
+        Ok(s) => s,
+        Err(e) => return set_handle_error(handle, &e),
+    };
+    match handle.client.bit_count(key_slice, start_byte, end_byte) {
+        Ok(count) => {
+            // SAFETY: Non-null `out_count` checked above.
+            unsafe { *out_count = count };
+            MTR_OK
+        }
+        Err(e) => set_handle_error(handle, &e),
+    }
+}
+
+/// # Safety
+/// `h` must be a valid handle; `key` (`key_len` bytes) must be readable; `out_pos` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_bit_pos(
+    h: *mut MetatronHandle,
+    key: *const u8,
+    key_len: usize,
+    bit: u8,
+    start_byte: i64,
+    end_byte: i64,
+    out_pos: *mut i64,
+) -> i32 {
+    // SAFETY: Validated inside `handle_mut`.
+    let handle = match unsafe { handle_mut(h) } {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    clear_handle_error(handle);
+    if out_pos.is_null() {
+        return set_handle_error(handle, &Error::InvalidArgument("null out_pos".into()));
+    }
+    // SAFETY: Validated inside `bytes_arg`.
+    let key_slice = match unsafe { bytes_arg(key, key_len, "key") } {
+        Ok(s) => s,
+        Err(e) => return set_handle_error(handle, &e),
+    };
+    match handle
+        .client
+        .bit_pos(key_slice, bit != 0, start_byte, end_byte)
+    {
+        Ok(pos) => {
+            // SAFETY: Non-null `out_pos` checked above.
+            unsafe { *out_pos = pos.map_or(-1, |v| v as i64) };
+            MTR_OK
+        }
+        Err(e) => set_handle_error(handle, &e),
+    }
+}
+
+/// # Safety
+/// `h` must be a valid handle; `key`, `opts`, and `opts.mask_ptr` must be readable; `out_res` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_bit_mask(
+    h: *mut MetatronHandle,
+    key: *const u8,
+    key_len: usize,
+    opts: *const MtrBitMaskOpts,
+    out_res: *mut MtrBitMaskResult,
+) -> i32 {
+    // SAFETY: Validated inside `handle_mut`.
+    let handle = match unsafe { handle_mut(h) } {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    clear_handle_error(handle);
+    if opts.is_null() || out_res.is_null() {
+        return set_handle_error(
+            handle,
+            &Error::InvalidArgument("null opts or out_res".into()),
+        );
+    }
+    // SAFETY: Validated inside `bytes_arg`.
+    let key_slice = match unsafe { bytes_arg(key, key_len, "key") } {
+        Ok(s) => s,
+        Err(e) => return set_handle_error(handle, &e),
+    };
+    // SAFETY: Non-null `opts` checked above.
+    let opts_ref = unsafe { &*opts };
+    let op = match BitOpKind::from_u8(opts_ref.op) {
+        Ok(v) => v,
+        Err(e) => return set_handle_error(handle, &e),
+    };
+    // SAFETY: Validated inside `bytes_arg`.
+    let mask_slice = match unsafe { bytes_arg(opts_ref.mask_ptr, opts_ref.mask_len, "mask") } {
+        Ok(s) => s,
+        Err(e) => return set_handle_error(handle, &e),
+    };
+    let req = BitMaskReq {
+        key: key_slice.to_vec(),
+        byte_offset: opts_ref.byte_offset,
+        op,
+        mask: mask_slice.to_vec(),
+        ttl_ms: opts_ref.ttl_ms,
+        pinned: opts_ref.pinned != 0,
+    };
+    match handle.client.bit_mask(&req) {
+        Ok(resp) => {
+            // SAFETY: Non-null `out_res` checked above.
+            unsafe {
+                *out_res = MtrBitMaskResult {
+                    previous: MtrBytes::from_vec(resp.previous),
+                    current: MtrBytes::from_vec(resp.current),
+                    popcount: resp.popcount,
+                };
+            }
+            MTR_OK
+        }
+        Err(e) => set_handle_error(handle, &e),
+    }
+}
+
+/// # Safety
+/// `h` must be a valid handle; `dst_key`, `opts`, and source arrays must be readable; `out_res` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_bit_op(
+    h: *mut MetatronHandle,
+    dst_key: *const u8,
+    dst_key_len: usize,
+    opts: *const MtrBitOpOpts,
+    out_res: *mut MtrBitOpResult,
+) -> i32 {
+    // SAFETY: Validated inside `handle_mut`.
+    let handle = match unsafe { handle_mut(h) } {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    clear_handle_error(handle);
+    if opts.is_null() || out_res.is_null() {
+        return set_handle_error(
+            handle,
+            &Error::InvalidArgument("null opts or out_res".into()),
+        );
+    }
+    // SAFETY: Validated inside `bytes_arg`.
+    let dst_slice = match unsafe { bytes_arg(dst_key, dst_key_len, "dst_key") } {
+        Ok(s) => s,
+        Err(e) => return set_handle_error(handle, &e),
+    };
+    // SAFETY: Non-null `opts` checked above.
+    let opts_ref = unsafe { &*opts };
+    let op = match BitOpKind::from_u8(opts_ref.op) {
+        Ok(v) => v,
+        Err(e) => return set_handle_error(handle, &e),
+    };
+    if opts_ref.src_count == 0 || opts_ref.src_ptrs.is_null() || opts_ref.src_lens.is_null() {
+        return set_handle_error(
+            handle,
+            &Error::InvalidArgument("bit_op requires non-empty source keys".into()),
+        );
+    }
+    // SAFETY: Caller guarantees `src_ptrs` and `src_lens` have `src_count` readable elements.
+    let ptrs = unsafe { std::slice::from_raw_parts(opts_ref.src_ptrs, opts_ref.src_count) };
+    // SAFETY: Caller guarantees `src_lens` has `src_count` readable elements.
+    let lens = unsafe { std::slice::from_raw_parts(opts_ref.src_lens, opts_ref.src_count) };
+    let mut src_keys = Vec::with_capacity(opts_ref.src_count);
+    for (&p, &l) in ptrs.iter().zip(lens.iter()) {
+        // SAFETY: Validated inside `bytes_arg`.
+        match unsafe { bytes_arg(p, l, "src_key") } {
+            Ok(s) => src_keys.push(s.to_vec()),
+            Err(e) => return set_handle_error(handle, &e),
+        }
+    }
+    let req = BitOpReq {
+        op,
+        dst_key: dst_slice.to_vec(),
+        src_keys,
+        ttl_ms: opts_ref.ttl_ms,
+        pinned: opts_ref.pinned != 0,
+    };
+    match handle.client.bit_op(&req) {
+        Ok(resp) => {
+            // SAFETY: Non-null `out_res` checked above.
+            unsafe {
+                *out_res = MtrBitOpResult {
+                    byte_len: resp.byte_len,
+                    popcount: resp.popcount,
+                };
             }
             MTR_OK
         }

@@ -731,6 +731,127 @@ fn kv_atomic_quota_and_queue_synergy() {
         },
     );
 
+    let bs1 = BoolResp::decode(
+        &c.call_ok(
+            MtrOp::BitSet,
+            0,
+            &metatron_wire::BitSetReq {
+                key: b"dau:d1".to_vec(),
+                bit_offset: 5,
+                value: true,
+                ttl_ms: 60_000,
+                pinned: false,
+            },
+        )
+        .payload,
+    )
+    .unwrap();
+    assert!(!bs1.ok);
+    c.call_ok(
+        MtrOp::BitSet,
+        0,
+        &metatron_wire::BitSetReq {
+            key: b"dau:d1".to_vec(),
+            bit_offset: 130,
+            value: true,
+            ttl_ms: 60_000,
+            pinned: false,
+        },
+    );
+    let bg = BoolResp::decode(
+        &c.call_ok(
+            MtrOp::BitGet,
+            0,
+            &metatron_wire::BitGetReq {
+                key: b"dau:d1".to_vec(),
+                bit_offset: 130,
+            },
+        )
+        .payload,
+    )
+    .unwrap();
+    assert!(bg.ok);
+    let bcnt = metatron_wire::BitCountResp::decode(
+        &c.call_ok(
+            MtrOp::BitCount,
+            0,
+            &metatron_wire::BitCountReq {
+                key: b"dau:d1".to_vec(),
+                start_byte: 0,
+                end_byte: -1,
+            },
+        )
+        .payload,
+    )
+    .unwrap();
+    assert_eq!(bcnt.count, 2);
+    let bpos = metatron_wire::BitPosResp::decode(
+        &c.call_ok(
+            MtrOp::BitPos,
+            0,
+            &metatron_wire::BitPosReq {
+                key: b"dau:d1".to_vec(),
+                bit: true,
+                start_byte: 0,
+                end_byte: -1,
+            },
+        )
+        .payload,
+    )
+    .unwrap();
+    assert_eq!(bpos.pos, 5);
+
+    let bmask = metatron_wire::BitMaskResp::decode(
+        &c.call_ok(
+            MtrOp::BitMask,
+            0,
+            &metatron_wire::BitMaskReq {
+                key: b"dau:d2".to_vec(),
+                byte_offset: 0,
+                op: metatron_core::BitOpKind::Or,
+                mask: vec![0x20, 0x01],
+                ttl_ms: 60_000,
+                pinned: false,
+            },
+        )
+        .payload,
+    )
+    .unwrap();
+    assert_eq!(bmask.current, vec![0x20, 0x01]);
+    assert_eq!(bmask.popcount, 2);
+
+    let bop = metatron_wire::BitOpResp::decode(
+        &c.call_ok(
+            MtrOp::BitOp,
+            0,
+            &metatron_wire::BitOpReq {
+                op: metatron_core::BitOpKind::And,
+                dst_key: b"dau:both".to_vec(),
+                src_keys: vec![b"dau:d1".to_vec(), b"dau:d2".to_vec()],
+                ttl_ms: 60_000,
+                pinned: false,
+            },
+        )
+        .payload,
+    )
+    .unwrap();
+    assert_eq!(bop.popcount, 1);
+    let both_pos = metatron_wire::BitPosResp::decode(
+        &c.call_ok(
+            MtrOp::BitPos,
+            0,
+            &metatron_wire::BitPosReq {
+                key: b"dau:both".to_vec(),
+                bit: true,
+                start_byte: 0,
+                end_byte: -1,
+            },
+        )
+        .payload,
+    )
+    .unwrap();
+    assert_eq!(both_pos.pos, 5);
+
     let mut tiny = TestClient::connect(addr);
     tiny.auth(3, "root", "root-secret").unwrap();
     let quota_err = tiny.call_err(
@@ -1097,6 +1218,18 @@ fn backup_restore_and_wal_restart() {
         },
     );
     c10.call_ok(
+        MtrOp::BitMask,
+        0,
+        &metatron_wire::BitMaskReq {
+            key: b"flags:orders".to_vec(),
+            byte_offset: 0,
+            op: metatron_core::BitOpKind::Or,
+            mask: vec![0xA5, 0x03],
+            ttl_ms: 0,
+            pinned: true,
+        },
+    );
+    c10.call_ok(
         MtrOp::QEnqueue,
         0,
         &QEnqueueReq {
@@ -1175,6 +1308,21 @@ fn backup_restore_and_wal_restart() {
     )
     .unwrap();
     assert_eq!(z_after.items, vec![(b"item-a".to_vec(), 42.5)]);
+    let bm_after = metatron_wire::BitCountResp::decode(
+        &c10_restarted
+            .call_ok(
+                MtrOp::BitCount,
+                0,
+                &metatron_wire::BitCountReq {
+                    key: b"flags:orders".to_vec(),
+                    start_byte: 0,
+                    end_byte: -1,
+                },
+            )
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(bm_after.count, 6);
     let q_after = QLeaseJobResp::decode(
         &c10_restarted
             .call_ok(
