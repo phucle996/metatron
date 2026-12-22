@@ -941,3 +941,45 @@ fn bitmap_and_bitmask_ops_and_wal_recovery() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bitmap_simd_large_lengths_match_reference() {
+    use metatron_core::BitOpKind;
+
+    use crate::{eval_bitop, popcount_bytes};
+
+    for len in [
+        0usize, 1, 7, 8, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257, 1031,
+    ] {
+        let a: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        let b: Vec<u8> = (0..len).map(|i| ((i * 71 + 5) & 0xFF) as u8).collect();
+
+        let ref_pop_a: u64 = a.iter().map(|x| u64::from(x.count_ones())).sum();
+        assert_eq!(popcount_bytes(&a), ref_pop_a, "popcount mismatch len={len}");
+
+        let not_res = eval_bitop(BitOpKind::Not, &[&a]).unwrap();
+        let ref_not: Vec<u8> = a.iter().map(|x| !x).collect();
+        assert_eq!(not_res, ref_not, "NOT mismatch len={len}");
+
+        for op in [
+            BitOpKind::And,
+            BitOpKind::Or,
+            BitOpKind::Xor,
+            BitOpKind::AndNot,
+        ] {
+            let got = eval_bitop(op, &[&a, &b]).unwrap();
+            let exp: Vec<u8> = a
+                .iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| match op {
+                    BitOpKind::And => x & y,
+                    BitOpKind::Or => x | y,
+                    BitOpKind::Xor => x ^ y,
+                    BitOpKind::AndNot => x & !y,
+                    BitOpKind::Not => !x,
+                })
+                .collect();
+            assert_eq!(got, exp, "bitop {op:?} mismatch len={len}");
+        }
+    }
+}

@@ -52,26 +52,13 @@ fn crc32c_sw(init: u32, data: &[u8]) -> u32 {
 unsafe fn crc32c_sse42(init: u32, data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     let mut crc = (!init) as u64;
-    let mut i = 0usize;
-    let len = data.len();
-    while i + 8 <= len {
-        let word = u64::from_le_bytes([
-            data[i],
-            data[i + 1],
-            data[i + 2],
-            data[i + 3],
-            data[i + 4],
-            data[i + 5],
-            data[i + 6],
-            data[i + 7],
-        ]);
-        crc = _mm_crc32_u64(crc, word);
-        i += 8;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(*chunk));
     }
     let mut crc32 = crc as u32;
-    while i < len {
-        crc32 = _mm_crc32_u8(crc32, data[i]);
-        i += 1;
+    for &b in rem {
+        crc32 = _mm_crc32_u8(crc32, b);
     }
     !crc32
 }

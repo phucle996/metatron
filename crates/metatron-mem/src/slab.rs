@@ -178,7 +178,6 @@ struct SlabPage {
     meta: Box<[SlotMeta]>,
     word_mask: u32,
     used_slots: u16,
-    capacity: u16,
     cold: bool,
     in_warm_free: bool,
 }
@@ -205,7 +204,6 @@ impl SlabPage {
             meta,
             word_mask,
             used_slots: 0,
-            capacity: capacity as u16,
             cold: false,
             in_warm_free: false,
         })
@@ -248,16 +246,26 @@ impl SlabPage {
     }
 
     #[inline]
-    fn is_slot_live(&self, slot: usize, generation: u16) -> bool {
-        if slot >= self.capacity as usize || generation == 0 {
-            return false;
+    fn live_meta(&self, slot: usize, generation: u16) -> Option<SlotMeta> {
+        if generation == 0 {
+            return None;
+        }
+        let &meta = self.meta.get(slot)?;
+        if meta.generation != generation {
+            return None;
         }
         let w = slot >> 6;
         let b = slot & 63;
-        if (self.free_bitmap[w] & (1u64 << b)) != 0 {
-            return false;
+        let &word = self.free_bitmap.get(w)?;
+        if (word & (1u64 << b)) != 0 {
+            return None;
         }
-        self.meta[slot].generation == generation
+        Some(meta)
+    }
+
+    #[inline]
+    fn is_slot_live(&self, slot: usize, generation: u16) -> bool {
+        self.live_meta(slot, generation).is_some()
     }
 
     #[inline]
@@ -527,10 +535,7 @@ impl SlabArena {
         }
         let page = self.classes[class_idx].pages.get(page_idx)?;
         let slot = handle.slot() as usize;
-        if !page.is_slot_live(slot, generation) {
-            return None;
-        }
-        let meta = page.meta[slot];
+        let meta = page.live_meta(slot, generation)?;
         let total_len = meta.total_len as usize;
         if meta.key_len as usize != expected_key_len || expected_key_len > total_len {
             return None;
@@ -568,10 +573,8 @@ impl SlabArena {
         }
         let page = self.classes[class_idx].pages.get(page_idx)?;
         let slot = handle.slot() as usize;
-        if !page.is_slot_live(slot, generation) {
-            return None;
-        }
-        let key_len = page.meta[slot].key_len as usize;
+        let meta = page.live_meta(slot, generation)?;
+        let key_len = meta.key_len as usize;
         let offset = slot * SIZE_CLASSES[class_idx];
         // SAFETY: slot is live and offset + key_len <= offset + total_len <= SLAB_PAGE_SIZE.
         Some(unsafe { std::slice::from_raw_parts(page.block.as_ptr().add(offset), key_len) })
@@ -609,10 +612,7 @@ impl SlabArena {
         }
         let page = self.classes[class_idx].pages.get_mut(page_idx)?;
         let slot = handle.slot() as usize;
-        if !page.is_slot_live(slot, generation) {
-            return None;
-        }
-        let meta = page.meta[slot];
+        let meta = page.live_meta(slot, generation)?;
         let total_len = meta.total_len as usize;
         if meta.key_len as usize != key_len || key_len > total_len {
             return None;

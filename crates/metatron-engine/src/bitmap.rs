@@ -29,8 +29,78 @@ pub struct BitMaskOutcome {
 
 #[inline]
 pub fn popcount_bytes(bytes: &[u8]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len() >= 64
+            && std::arch::is_x86_feature_detected!("avx512vpopcntdq")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+        {
+            // SAFETY: AVX-512 VPOPCNTDQ + VL verified by runtime feature detection.
+            return unsafe { popcount_bytes_avx512(bytes) };
+        }
+        if std::arch::is_x86_feature_detected!("popcnt") {
+            // SAFETY: POPCNT verified by runtime feature detection.
+            return unsafe { popcount_bytes_popcnt(bytes) };
+        }
+    }
+    popcount_bytes_sw(bytes)
+}
+
+#[inline]
+fn popcount_bytes_sw(bytes: &[u8]) -> u64 {
     let mut total = 0u64;
     let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        total += u64::from_ne_bytes(*chunk).count_ones() as u64;
+    }
+    for &b in rem {
+        total += b.count_ones() as u64;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn popcount_bytes_popcnt(bytes: &[u8]) -> u64 {
+    let mut s0 = 0u64;
+    let mut s1 = 0u64;
+    let mut s2 = 0u64;
+    let mut s3 = 0u64;
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    for block in blocks {
+        let (words, _) = block.as_chunks::<8>();
+        s0 += u64::from_ne_bytes(words[0]).count_ones() as u64;
+        s1 += u64::from_ne_bytes(words[1]).count_ones() as u64;
+        s2 += u64::from_ne_bytes(words[2]).count_ones() as u64;
+        s3 += u64::from_ne_bytes(words[3]).count_ones() as u64;
+    }
+    let mut total = s0 + s1 + s2 + s3;
+    let (chunks, rem) = tail.as_chunks::<8>();
+    for chunk in chunks {
+        total += u64::from_ne_bytes(*chunk).count_ones() as u64;
+    }
+    for &b in rem {
+        total += b.count_ones() as u64;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vpopcntdq,avx512vl,popcnt")]
+unsafe fn popcount_bytes_avx512(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::{
+        _mm512_add_epi64, _mm512_loadu_si512, _mm512_popcnt_epi64, _mm512_reduce_add_epi64,
+        _mm512_setzero_si512,
+    };
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    let mut acc = _mm512_setzero_si512();
+    for block in blocks {
+        // SAFETY: `block` points to 64 contiguous readable bytes.
+        let v = unsafe { _mm512_loadu_si512(block.as_ptr().cast()) };
+        acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(v));
+    }
+    let mut total = _mm512_reduce_add_epi64(acc) as u64;
+    let (chunks, rem) = tail.as_chunks::<8>();
     for chunk in chunks {
         total += u64::from_ne_bytes(*chunk).count_ones() as u64;
     }
@@ -92,43 +162,165 @@ pub fn find_bit_pos(bytes: &[u8], bit: bool, start_byte: usize, end_byte: usize)
     None
 }
 
+#[inline]
 fn apply_mask_op_slice(dst: &mut [u8], op: BitOpKind, mask: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let n = if op == BitOpKind::Not {
+            dst.len()
+        } else {
+            dst.len().min(mask.len())
+        };
+        if n >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified by runtime feature detection.
+            unsafe {
+                apply_mask_op_avx2(dst, op, mask);
+            }
+            return;
+        }
+    }
+    apply_mask_op_scalar(dst, op, mask);
+}
+
+fn apply_mask_op_scalar(dst: &mut [u8], op: BitOpKind, mask: &[u8]) {
     match op {
         BitOpKind::Not => {
             let (chunks, rem) = dst.as_chunks_mut::<8>();
             for chunk in chunks {
-                let v = u64::from_ne_bytes(*chunk);
-                *chunk = (!v).to_ne_bytes();
+                *chunk = (!u64::from_ne_bytes(*chunk)).to_ne_bytes();
             }
             for b in rem {
                 *b = !*b;
             }
         }
-        BitOpKind::And | BitOpKind::Or | BitOpKind::Xor | BitOpKind::AndNot => {
+        BitOpKind::And => {
             let n = dst.len().min(mask.len());
             let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<8>();
             let (m_chunks, m_rem) = mask[..n].as_chunks::<8>();
             for (dc, mc) in d_chunks.iter_mut().zip(m_chunks.iter()) {
-                let dv = u64::from_ne_bytes(*dc);
-                let mv = u64::from_ne_bytes(*mc);
-                let out = match op {
-                    BitOpKind::And => dv & mv,
-                    BitOpKind::Or => dv | mv,
-                    BitOpKind::Xor => dv ^ mv,
-                    BitOpKind::AndNot => dv & !mv,
-                    BitOpKind::Not => !dv,
-                };
-                *dc = out.to_ne_bytes();
+                *dc = (u64::from_ne_bytes(*dc) & u64::from_ne_bytes(*mc)).to_ne_bytes();
             }
             for (db, &mb) in d_rem.iter_mut().zip(m_rem.iter()) {
-                *db = match op {
-                    BitOpKind::And => *db & mb,
-                    BitOpKind::Or => *db | mb,
-                    BitOpKind::Xor => *db ^ mb,
-                    BitOpKind::AndNot => *db & !mb,
-                    BitOpKind::Not => !*db,
-                };
+                *db &= mb;
             }
+        }
+        BitOpKind::Or => {
+            let n = dst.len().min(mask.len());
+            let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<8>();
+            let (m_chunks, m_rem) = mask[..n].as_chunks::<8>();
+            for (dc, mc) in d_chunks.iter_mut().zip(m_chunks.iter()) {
+                *dc = (u64::from_ne_bytes(*dc) | u64::from_ne_bytes(*mc)).to_ne_bytes();
+            }
+            for (db, &mb) in d_rem.iter_mut().zip(m_rem.iter()) {
+                *db |= mb;
+            }
+        }
+        BitOpKind::Xor => {
+            let n = dst.len().min(mask.len());
+            let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<8>();
+            let (m_chunks, m_rem) = mask[..n].as_chunks::<8>();
+            for (dc, mc) in d_chunks.iter_mut().zip(m_chunks.iter()) {
+                *dc = (u64::from_ne_bytes(*dc) ^ u64::from_ne_bytes(*mc)).to_ne_bytes();
+            }
+            for (db, &mb) in d_rem.iter_mut().zip(m_rem.iter()) {
+                *db ^= mb;
+            }
+        }
+        BitOpKind::AndNot => {
+            let n = dst.len().min(mask.len());
+            let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<8>();
+            let (m_chunks, m_rem) = mask[..n].as_chunks::<8>();
+            for (dc, mc) in d_chunks.iter_mut().zip(m_chunks.iter()) {
+                *dc = (u64::from_ne_bytes(*dc) & !u64::from_ne_bytes(*mc)).to_ne_bytes();
+            }
+            for (db, &mb) in d_rem.iter_mut().zip(m_rem.iter()) {
+                *db &= !mb;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_mask_op_avx2(dst: &mut [u8], op: BitOpKind, mask: &[u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_loadu_si256, _mm256_or_si256,
+        _mm256_set1_epi8, _mm256_storeu_si256, _mm256_xor_si256,
+    };
+    match op {
+        BitOpKind::Not => {
+            let ones = _mm256_set1_epi8(-1);
+            let (chunks, rem) = dst.as_chunks_mut::<32>();
+            for chunk in chunks {
+                let ptr = chunk.as_mut_ptr().cast::<__m256i>();
+                // SAFETY: `chunk` is 32 contiguous readable/writable bytes.
+                unsafe {
+                    let v = _mm256_loadu_si256(ptr);
+                    _mm256_storeu_si256(ptr, _mm256_xor_si256(v, ones));
+                }
+            }
+            apply_mask_op_scalar(rem, BitOpKind::Not, &[]);
+        }
+        BitOpKind::And => {
+            let n = dst.len().min(mask.len());
+            let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<32>();
+            let (m_chunks, m_rem) = mask[..n].as_chunks::<32>();
+            for (dc, mc) in d_chunks.iter_mut().zip(m_chunks.iter()) {
+                let dp = dc.as_mut_ptr().cast::<__m256i>();
+                let mp = mc.as_ptr().cast::<__m256i>();
+                // SAFETY: Both slices have 32 contiguous bytes.
+                unsafe {
+                    let out = _mm256_and_si256(_mm256_loadu_si256(dp), _mm256_loadu_si256(mp));
+                    _mm256_storeu_si256(dp, out);
+                }
+            }
+            apply_mask_op_scalar(d_rem, BitOpKind::And, m_rem);
+        }
+        BitOpKind::Or => {
+            let n = dst.len().min(mask.len());
+            let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<32>();
+            let (m_chunks, m_rem) = mask[..n].as_chunks::<32>();
+            for (dc, mc) in d_chunks.iter_mut().zip(m_chunks.iter()) {
+                let dp = dc.as_mut_ptr().cast::<__m256i>();
+                let mp = mc.as_ptr().cast::<__m256i>();
+                // SAFETY: Both slices have 32 contiguous bytes.
+                unsafe {
+                    let out = _mm256_or_si256(_mm256_loadu_si256(dp), _mm256_loadu_si256(mp));
+                    _mm256_storeu_si256(dp, out);
+                }
+            }
+            apply_mask_op_scalar(d_rem, BitOpKind::Or, m_rem);
+        }
+        BitOpKind::Xor => {
+            let n = dst.len().min(mask.len());
+            let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<32>();
+            let (m_chunks, m_rem) = mask[..n].as_chunks::<32>();
+            for (dc, mc) in d_chunks.iter_mut().zip(m_chunks.iter()) {
+                let dp = dc.as_mut_ptr().cast::<__m256i>();
+                let mp = mc.as_ptr().cast::<__m256i>();
+                // SAFETY: Both slices have 32 contiguous bytes.
+                unsafe {
+                    let out = _mm256_xor_si256(_mm256_loadu_si256(dp), _mm256_loadu_si256(mp));
+                    _mm256_storeu_si256(dp, out);
+                }
+            }
+            apply_mask_op_scalar(d_rem, BitOpKind::Xor, m_rem);
+        }
+        BitOpKind::AndNot => {
+            let n = dst.len().min(mask.len());
+            let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<32>();
+            let (m_chunks, m_rem) = mask[..n].as_chunks::<32>();
+            for (dc, mc) in d_chunks.iter_mut().zip(m_chunks.iter()) {
+                let dp = dc.as_mut_ptr().cast::<__m256i>();
+                let mp = mc.as_ptr().cast::<__m256i>();
+                // SAFETY: Both slices have 32 contiguous bytes.
+                // Note: `_mm256_andnot_si256(a, b)` computes `(!a) & b` = `dst & !mask`.
+                unsafe {
+                    let out = _mm256_andnot_si256(_mm256_loadu_si256(mp), _mm256_loadu_si256(dp));
+                    _mm256_storeu_si256(dp, out);
+                }
+            }
+            apply_mask_op_scalar(d_rem, BitOpKind::AndNot, m_rem);
         }
     }
 }

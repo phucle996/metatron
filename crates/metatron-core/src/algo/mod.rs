@@ -54,26 +54,13 @@ fn crc32c_sw(init: u32, data: &[u8]) -> u32 {
 unsafe fn crc32c_sse42(init: u32, data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     let mut crc = (!init) as u64;
-    let mut i = 0usize;
-    let len = data.len();
-    while i + 8 <= len {
-        let word = u64::from_le_bytes([
-            data[i],
-            data[i + 1],
-            data[i + 2],
-            data[i + 3],
-            data[i + 4],
-            data[i + 5],
-            data[i + 6],
-            data[i + 7],
-        ]);
-        crc = _mm_crc32_u64(crc, word);
-        i += 8;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(*chunk));
     }
     let mut crc32 = crc as u32;
-    while i < len {
-        crc32 = _mm_crc32_u8(crc32, data[i]);
-        i += 1;
+    for &b in rem {
+        crc32 = _mm_crc32_u8(crc32, b);
     }
     !crc32
 }
@@ -90,26 +77,15 @@ pub const fn fast_hash_u64(mut x: u64) -> u64 {
 #[inline]
 pub fn fast_hash_bytes(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ (bytes.len() as u64);
-    let mut i = 0usize;
-    while i + 8 <= bytes.len() {
-        let w = u64::from_le_bytes([
-            bytes[i],
-            bytes[i + 1],
-            bytes[i + 2],
-            bytes[i + 3],
-            bytes[i + 4],
-            bytes[i + 5],
-            bytes[i + 6],
-            bytes[i + 7],
-        ]);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
         h = (h ^ w).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         h ^= h >> 27;
-        i += 8;
     }
-    while i < bytes.len() {
-        h = (h ^ (bytes[i] as u64)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    for &b in rem {
+        h = (h ^ (b as u64)).wrapping_mul(0x94D0_49BB_1331_11EB);
         h ^= h >> 31;
-        i += 1;
     }
     fast_hash_u64(h)
 }
