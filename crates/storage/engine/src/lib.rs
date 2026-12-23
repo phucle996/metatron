@@ -18,4 +18,4 @@ pub use queue::{
     QAckOutcome, QAckReq, QDlqEntry, QEnqueueOutcome, QEnqueueReq, QLeasedJob, QStats, WorkQueue,
 };
 pub use shard::{CoreShard, NsRuntimeStats, TickSummary};
-pub use snapshot::{SnapshotItem, SnapshotJobState};
+pub use snapshot::{SnapshotItem, SnapshotJobState, route_wal_record_core};

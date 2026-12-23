@@ -8,9 +8,9 @@ MODE="${1:---all}"
 
 check_hygiene() {
   echo "==> [Hygiene] Checking clippy allows, core purity, and SDK isolation"
-  if grep -rn "allow(clippy::" crates/ sdk/metatron-client/src/ >/dev/null 2>&1; then
+  if grep -rn "allow(clippy::" bins/ crates/ sdk/metatron-client/src/ >/dev/null 2>&1; then
     echo "FAIL: Found forbidden #[allow(clippy::...)]"
-    grep -rn "allow(clippy::" crates/ sdk/metatron-client/src/
+    grep -rn "allow(clippy::" bins/ crates/ sdk/metatron-client/src/
     exit 1
   fi
   if grep -rni "velda" sdk/ >/dev/null 2>&1; then

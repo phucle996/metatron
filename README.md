@@ -17,26 +17,32 @@ It combines ultra-low-latency cache/state operations (KV, GCRA rate limiting, fe
   - Dedicated **10% Reserved Queue Pool** (`queue_arena`) so Work Queues keep running even while Cache admission is paused under memory pressure.
 - **Cache + Work Queue Synergy:** `Q_ENQUEUE` checks `dedup_key` in `ShardTable` first (0B queue overhead on cache hit); `Q_ACK` enforces monotonic `fencing_token` anti-zombie checks and optionally writes the job result directly into Cache.
 - **Zero-`fork()` Durability & WAL Group Commit:** Per-namespace `Ephemeral` or `Durable` mode with per-core `io_uring` `IORING_REGISTER_BUFFERS` **WAL Group Commit** (amortizing `WriteFixed + linked Fsync` across up to 64 concurrent writes per core while preserving strict RPO = 0, with automatic POSIX downgrade) + in-RAM per-core chunked `zstd` backup/restore to local disk or S3-compatible storage (AWS SigV4). `Ephemeral` cache namespaces are automatically skipped during default backups.
-- **Centralized Control Plane, Multi-Partition Durable & Smart Cluster SDK:** Self-contained Metadata Raft (`crates/metatron-raft`) on `ns_0` synchronizes centralized **Users/RBAC (`PermMask`)**, **Namespace Catalog**, **1024-slot `Ephemeral` SlotMap**, and **multi-partition `Durable` replication groups (`--partitions 1..=64` with round-robin primaries)** with zero external dependencies (no etcd/Consul) and zero Raft on the data hot path. `Ephemeral` cache namespaces remain strictly `RF = 1` (zero WAL/replication/backup; automatic slot reassignment on node failure), while `Durable` namespaces support optional `Async` / `SemiSync` parallel batched replication (`crates/metatron-repl`) with epoch-encoded monotonic `fencing_token`, self-fencing (`ReplFence`), and automatic zero-`fork()` `zstd` snapshot catch-up for rejoined replicas. `sdk/metatron-client` ships `MetatronClusterClient` (Rust + C ABI `MetatronClusterHandle`) with zero-hop `route_key_slot` routing, automatic `301 Moved` / `307 NotLeader` redirects, `ReadPreference::PreferReplica`, and multi-node `MGET`/`MSET` fan-out without `CROSSSLOT`.
+- **Centralized Control Plane, Multi-Partition Durable & Smart Cluster SDK:** Self-contained Metadata Raft (`crates/cluster/raft`) on `ns_0` synchronizes centralized **Users/RBAC (`PermMask`)**, **Namespace Catalog**, **1024-slot `Ephemeral` SlotMap**, and **multi-partition `Durable` replication groups (`--partitions 1..=64` with round-robin primaries)** with zero external dependencies (no etcd/Consul) and zero Raft on the data hot path. `Ephemeral` cache namespaces remain strictly `RF = 1` (zero WAL/replication/backup; automatic slot reassignment on node failure), while `Durable` namespaces support optional `Async` / `SemiSync` parallel batched replication (`crates/cluster/repl`) with epoch-encoded monotonic `fencing_token`, self-fencing (`ReplFence`), and automatic zero-`fork()` `zstd` snapshot catch-up for rejoined replicas. `sdk/metatron-client` ships `MetatronClusterClient` (Rust + C ABI `MetatronClusterHandle`) with zero-hop `route_key_slot` routing, automatic `301 Moved` / `307 NotLeader` redirects, `ReadPreference::PreferReplica`, and multi-node `MGET`/`MSET` fan-out without `CROSSSLOT`.
 - **Binary Wire `MTR1` (32B Header, 4 MiB Chunk Cap):** Zero RESP text parsing, 2-way chunked streaming, strict zero-fallback `ns_id` RBAC (`READ`, `WRITE`, `QUEUE`, `ADMIN`, `BACKUP`, `ANALYZE`, `PERF`), native `ANALYZE`/`PERF` PMU probes, SPSC log ring, optional HTTP `/metrics`, and standalone Polyglot SDK in `/sdk`.
 
 ## Workspace Layout
 
-- `crates/metatron-core` — Pure primitives (`libc` + `serde` only), `CoreClock` 1 ms, CRC32C, zero-div hashes, boot hardware probe.
-- `crates/metatron-mem` — `SlabArena` (`MADV_DONTNEED`), `ShardTable` (16-slot SIMD), `HierarchicalTimingWheel` (5-level 1 ms), `MemoryPressureMonitor`.
-- `crates/metatron-wal` — Per-core WAL with fixed `CommitStagingRing` (`io_uring` / POSIX).
-- `crates/metatron-engine` — Single-owner `CoreShard` (KV, GCRA Rate Limit, Fencing Lease, Compact Hash/ZSet, Flat Bitmask/Bitmap, WorkQueue, Snapshot/WAL Replay).
-- `crates/metatron-backup` — Zero-`fork()` chunked `zstd` archive + S3 SigV4 client.
-- `crates/metatron-identity` — `ns_0` RBAC store (`PBKDF2-HMAC-SHA256`, zero-fallback) & `vseal:v1:` secret sealing.
-- `crates/metatron-config` — Strict fail-fast `metatron.toml` parser.
-- `crates/metatron-observability` — Per-core SPSC log ring, `CoreMetricsShard` + `/metrics`, static-dispatch `OpProbe` + PMU `PERF`, `SlowQueryRing`.
-- `crates/metatron-wire` — `MTR1` 32B frame codec, chunked stream state machine, `MCTL` UDS codec.
-- `crates/metatron-raft` — Self-contained Sans-I/O Metadata Raft consensus (`ns_0` centralized RBAC, NsCatalog, 1024-slot map, Durable group epochs).
-- `crates/metatron-repl` — Lightweight Data Plane replication for `Durable` namespaces (`ReplBacklogRing`, zero-`fork()` `zstd` snapshot/delta streaming, `SemiSync`, `ReplFence`).
-- `crates/metatron-server` — `metatrond` server binary (`SO_REUSEPORT` TCP/TLS, UDS admin, cluster peer transport, E2E suite).
-- `crates/metatron-ctl` — `metatronctl` CLI binary.
-- `crates/metatron-sim` — Deterministic Simulation Testing (DST) suite.
-- `sdk/` — Standalone native Rust client (`libmetatron_client` C ABI) and bindings for C11, C++20, Zig, Go, Python, Node.js, Java, and Rust.
+- **Binaries (`bins/`)**
+  - `bins/server` (`metatron-server` / `metatrond`) — Server daemon (`SO_REUSEPORT` TCP/TLS, UDS admin, cluster peer transport, E2E suite).
+  - `bins/ctl` (`metatron-ctl` / `metatronctl`) — Administrative & data CLI binary.
+- **Foundation (`crates/foundation/`)**
+  - `crates/foundation/core` (`metatron-core`) — Pure primitives (`libc` + `serde` only), `CoreClock` 1 ms, CRC32C, zero-div hashes, boot hardware probe.
+  - `crates/foundation/config` (`metatron-config`) — Strict fail-fast `metatron.toml` parser.
+  - `crates/foundation/identity` (`metatron-identity`) — `ns_0` RBAC store (`PBKDF2-HMAC-SHA256`, zero-fallback) & `vseal:v1:` secret sealing.
+  - `crates/foundation/observability` (`metatron-observability`) — Per-core SPSC log ring, `CoreMetricsShard` + `/metrics`, static-dispatch `OpProbe` + PMU `PERF`, `SlowQueryRing`.
+- **Storage & Per-Core Engine (`crates/storage/`)**
+  - `crates/storage/mem` (`metatron-mem`) — `SlabArena` (`MADV_DONTNEED`), `ShardTable` (16-slot SIMD), `HierarchicalTimingWheel` (5-level 1 ms), `MemoryPressureMonitor`.
+  - `crates/storage/wal` (`metatron-wal`) — Per-core WAL with fixed `CommitStagingRing` (`io_uring` / POSIX).
+  - `crates/storage/engine` (`metatron-engine`) — Single-owner `CoreShard` (KV, GCRA Rate Limit, Fencing Lease, Compact Hash/ZSet, Flat Bitmask/Bitmap, WorkQueue, Snapshot/WAL Replay).
+  - `crates/storage/backup` (`metatron-backup`) — Zero-`fork()` chunked `zstd` archive + S3 SigV4 client.
+- **Cluster & Wire Protocol (`crates/cluster/`)**
+  - `crates/cluster/wire` (`metatron-wire`) — `MTR1` 32B frame codec, chunked stream state machine, `MCTL` UDS codec.
+  - `crates/cluster/raft` (`metatron-raft`) — Self-contained Sans-I/O Metadata Raft consensus (`ns_0` centralized RBAC, NsCatalog, 1024-slot map, Durable group epochs).
+  - `crates/cluster/repl` (`metatron-repl`) — Lightweight Data Plane replication for `Durable` namespaces (`ReplBacklogRing`, zero-`fork()` `zstd` snapshot/delta streaming, `SemiSync`, `ReplFence`).
+- **Simulation Testing (`crates/testing/`)**
+  - `crates/testing/sim` (`metatron-sim`) — Deterministic Simulation Testing (DST) suite.
+- **Standalone Polyglot SDK (`sdk/`)**
+  - `sdk/` — Standalone native Rust client (`libmetatron_client` C ABI + `MetatronClusterClient`) and bindings for C11, C++20, Zig, Go, Python, Node.js, Java, and Rust.
 
 ## Quick Start
 

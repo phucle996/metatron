@@ -1,6 +1,6 @@
 use metatron_core::{
     EntryKind, JobId, JobPriority, MetatronError, NamespaceMode, NamespaceSpec, NsId, QueueId,
-    Result,
+    Result, route_key_core, route_queue_core,
 };
 use metatron_mem::{SlabHandle, TableSlot, TimerEntry, TimerKind};
 use metatron_wal::{WalOp, WalRecord};
@@ -489,7 +489,79 @@ impl CoreShard {
         }
         Ok(imported)
     }
+}
 
+/// Compute the exact local core shard that owns `rec` on a node with `shard_count` cores.
+/// Returns `None` for shard-wide metadata records (`WalOp::NsSpec`) that must be replayed on all cores.
+pub fn route_wal_record_core(rec: &WalRecord, shard_count: usize) -> Option<usize> {
+    let n = shard_count.max(1);
+    let mut r = Cursor::new(&rec.payload);
+    match rec.op {
+        WalOp::NsSpec => None,
+        WalOp::KvSet => {
+            let _ = r.read_bool().ok()?;
+            let _ = r.read_u64().ok()?;
+            let key = r.read_bytes_u16().ok()?;
+            Some(route_key_core(rec.ns_id, key, n))
+        }
+        WalOp::KvDel => {
+            let key = r.read_bytes_u16().ok()?;
+            Some(route_key_core(rec.ns_id, key, n))
+        }
+        WalOp::RateLimit => {
+            let _ = r.read_u64().ok()?;
+            let key = r.read_bytes_u16().ok()?;
+            Some(route_key_core(rec.ns_id, key, n))
+        }
+        WalOp::Lease => {
+            let sub = r.read_u8().ok()?;
+            if sub == 0 {
+                let _ = r.read_u64().ok()?;
+                let _ = r.read_u64().ok()?;
+            }
+            let key = r.read_bytes_u16().ok()?;
+            Some(route_key_core(rec.ns_id, key, n))
+        }
+        WalOp::HashOp | WalOp::ZSetOp | WalOp::BitmapOp => {
+            let sub = r.read_u8().ok()?;
+            if sub == 0 {
+                let _ = r.read_bool().ok()?;
+                let _ = r.read_u64().ok()?;
+            }
+            let key = r.read_bytes_u16().ok()?;
+            Some(route_key_core(rec.ns_id, key, n))
+        }
+        WalOp::QEnqueue => {
+            let _ = r.read_u64().ok()?;
+            let _ = r.read_u8().ok()?;
+            let _ = r.read_u64().ok()?;
+            let _ = r.read_u32().ok()?;
+            let queue = r.read_bytes_u16().ok()?;
+            Some(route_queue_core(rec.ns_id, queue, n))
+        }
+        WalOp::QLease => {
+            let _ = r.read_u64().ok()?;
+            let _ = r.read_u64().ok()?;
+            let _ = r.read_u64().ok()?;
+            let queue = r.read_bytes_u16().ok()?;
+            Some(route_queue_core(rec.ns_id, queue, n))
+        }
+        WalOp::QAck => {
+            let _ = r.read_u64().ok()?;
+            let queue = r.read_bytes_u16().ok()?;
+            Some(route_queue_core(rec.ns_id, queue, n))
+        }
+        WalOp::QNack | WalOp::QDlq => {
+            let _ = r.read_u64().ok()?;
+            let _ = r.read_u32().ok()?;
+            let _ = r.read_u64().ok()?;
+            let queue = r.read_bytes_u16().ok()?;
+            Some(route_queue_core(rec.ns_id, queue, n))
+        }
+    }
+}
+
+impl CoreShard {
     pub fn replay_wal(&mut self, records: &[WalRecord]) -> Result<usize> {
         let now_ms = self.clock.now_ms();
         let mut applied = 0usize;

@@ -14,7 +14,7 @@ use metatron_core::{
     MetatronError, NamespaceMode, NsId, ReplRole, ReplicationMode, Result, epoch_millis,
     route_key_core, route_key_slot, route_queue_core, route_queue_slot,
 };
-use metatron_engine::SnapshotItem;
+use metatron_engine::{SnapshotItem, route_wal_record_core};
 use metatron_raft::{
     ClusterMetadataState, MetaCommand, PersistedRaftState, RaftAction, RaftConfig, RaftMsg,
     RaftNode, RaftRole, durable_group_key, load_raft_state, save_raft_state,
@@ -35,6 +35,7 @@ use crate::shard_host::{ProbeKind, ShardCommand, ShardResponse};
 const MAX_PEER_FRAME_LEN: usize = 32 * 1024 * 1024;
 const TICK_STEP_MS: u64 = 10;
 const PROPOSAL_TIMEOUT_MS: u64 = 5_000;
+const CONTROL_LANE: u16 = u16::MAX;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WireWalEntry {
@@ -96,6 +97,7 @@ enum PeerWireMsg {
 struct ReplicaGroupState {
     term_epoch: u64,
     applied_lsn: u64,
+    shard_applied_lsn: BTreeMap<u16, u64>,
     pending_snapshot: Vec<SnapshotItem>,
 }
 
@@ -104,8 +106,8 @@ struct ClusterInner {
     meta: ClusterMetadataState,
     peer_addrs: BTreeMap<u32, String>,
     last_peer_seen_ms: BTreeMap<u32, u64>,
-    primary_repl: BTreeMap<u64, PrimaryShardRepl>,
-    primary_next_lsn: BTreeMap<u64, u64>,
+    primary_repl: BTreeMap<(u64, u16), PrimaryShardRepl>,
+    primary_next_lsn: BTreeMap<(u64, u16), u64>,
     replica_repl: BTreeMap<u64, ReplicaGroupState>,
     fenced_epochs: BTreeMap<u64, u64>,
     pending_proposals: BTreeMap<u64, SyncSender<Result<()>>>,
@@ -117,18 +119,24 @@ enum LocalEffect {
     ReconcileGroups,
 }
 
+type PeerLaneSlot = Arc<Mutex<Option<TcpStream>>>;
+
 struct PeerPool {
-    streams: Mutex<BTreeMap<String, TcpStream>>,
+    lanes: Mutex<BTreeMap<(String, u16), PeerLaneSlot>>,
 }
 
 impl PeerPool {
     fn new() -> Self {
         Self {
-            streams: Mutex::new(BTreeMap::new()),
+            lanes: Mutex::new(BTreeMap::new()),
         }
     }
 
     fn send(&self, addr: &str, msg: &PeerWireMsg) {
+        self.send_lane(addr, CONTROL_LANE, msg);
+    }
+
+    fn send_lane(&self, addr: &str, lane: u16, msg: &PeerWireMsg) {
         let Ok(encoded) = serde_json::to_vec(msg) else {
             return;
         };
@@ -139,20 +147,25 @@ impl PeerPool {
         frame.extend_from_slice(&len_u32.to_le_bytes());
         frame.extend_from_slice(&encoded);
 
-        let mut cached = self
-            .streams
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(addr));
+        let lane_lock = {
+            let Ok(mut map) = self.lanes.lock() else {
+                return;
+            };
+            Arc::clone(
+                map.entry((addr.to_owned(), lane))
+                    .or_insert_with(|| Arc::new(Mutex::new(None))),
+            )
+        };
 
-        if let Some(mut stream) = cached.take()
+        let Ok(mut guard) = lane_lock.lock() else {
+            return;
+        };
+        if let Some(stream) = guard.as_mut()
             && stream.write_all(&frame).is_ok()
         {
-            if let Ok(mut map) = self.streams.lock() {
-                map.insert(addr.to_owned(), stream);
-            }
             return;
         }
+        *guard = None;
 
         let Ok(sock_addr) = addr.parse::<SocketAddr>() else {
             return;
@@ -160,10 +173,8 @@ impl PeerPool {
         if let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(150)) {
             let _ = stream.set_nodelay(true);
             let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-            if stream.write_all(&frame).is_ok()
-                && let Ok(mut map) = self.streams.lock()
-            {
-                map.insert(addr.to_owned(), stream);
+            if stream.write_all(&frame).is_ok() {
+                *guard = Some(stream);
             }
         }
     }
@@ -426,8 +437,9 @@ impl ClusterCoordinator {
                     leader_hint: target,
                 });
             }
-            if let Some(prim) = g.primary_repl.get(&gkey)
-                && prim.role() == ReplRole::Fenced
+            if g.primary_repl
+                .get(&(gkey, 0))
+                .is_some_and(|prim| prim.role() == ReplRole::Fenced)
             {
                 let target = g
                     .meta
@@ -477,17 +489,18 @@ impl ClusterCoordinator {
         &self,
         shard_id: usize,
         captured: Vec<(u16, WalRecord)>,
-    ) -> Vec<(u64, u64)> {
+    ) -> Vec<(u64, u16, u64)> {
         if captured.is_empty() {
             return Vec::new();
         }
+        let sid = shard_id as u16;
         let mut by_group: BTreeMap<(u32, u16), Vec<WalRecord>> = BTreeMap::new();
         for (part, rec) in captured {
             by_group.entry((rec.ns_id.0, part)).or_default().push(rec);
         }
 
         let mut outbound: Vec<(String, PeerWireMsg)> = Vec::new();
-        let mut semisync_targets: Vec<(u64, u64)> = Vec::new();
+        let mut semisync_targets: Vec<(u64, u16, u64)> = Vec::new();
 
         {
             let Ok(mut g) = self.inner.lock() else {
@@ -522,9 +535,9 @@ impl ClusterCoordinator {
                     })
                     .collect();
 
-                let next_lsn = inner.primary_next_lsn.entry(gkey).or_insert(0);
-                let prim = inner.primary_repl.entry(gkey).or_insert_with(|| {
-                    PrimaryShardRepl::new(0, term_epoch, self.backlog_max_bytes)
+                let next_lsn = inner.primary_next_lsn.entry((gkey, sid)).or_insert(0);
+                let prim = inner.primary_repl.entry((gkey, sid)).or_insert_with(|| {
+                    PrimaryShardRepl::new(sid, term_epoch, self.backlog_max_bytes)
                 });
                 let mut entries = Vec::with_capacity(records.len());
                 let mut max_lsn = 0u64;
@@ -550,26 +563,26 @@ impl ClusterCoordinator {
                     ns_id,
                     partition_id: part,
                     term_epoch,
-                    shard_id: shard_id as u16,
+                    shard_id: sid,
                     entries,
                 };
                 for addr in replicas {
                     outbound.push((addr, msg.clone()));
                 }
                 if mode == ReplicationMode::SemiSync && max_lsn > 0 {
-                    semisync_targets.push((gkey, max_lsn));
+                    semisync_targets.push((gkey, sid, max_lsn));
                 }
             }
         }
 
         for (addr, msg) in outbound {
-            self.pool.send(&addr, &msg);
+            self.pool.send_lane(&addr, sid, &msg);
         }
 
         semisync_targets
     }
 
-    pub fn wait_semisync_batch(&self, targets: &[(u64, u64)]) {
+    pub fn wait_semisync_batch(&self, targets: &[(u64, u16, u64)]) {
         if targets.is_empty() {
             return;
         }
@@ -580,9 +593,9 @@ impl ClusterCoordinator {
         };
         loop {
             let all_ok = self.inner.lock().ok().is_some_and(|g| {
-                targets.iter().all(|&(gkey, lsn)| {
+                targets.iter().all(|&(gkey, sid, lsn)| {
                     g.primary_repl
-                        .get(&gkey)
+                        .get(&(gkey, sid))
                         .is_some_and(|p| p.is_semisync_satisfied(lsn, 1))
                 })
             });
@@ -711,16 +724,23 @@ impl ClusterCoordinator {
         let mut groups = Vec::new();
         for (&gkey, dg) in &g.meta.durable_groups {
             let (role, local_lsn, peer_lsns) = if dg.primary_node == self.node_id {
-                if let Some(p) = g.primary_repl.get(&gkey) {
-                    let peers = p
-                        .peers()
-                        .iter()
-                        .map(|(&pid, prog)| (pid, prog.acked_lsn))
-                        .collect();
-                    (format!("{:?}", p.role()), p.latest_lsn(), peers)
-                } else {
-                    ("Primary".to_owned(), 0, Vec::new())
+                let mut total_lsn = 0u64;
+                let mut peer_totals: BTreeMap<u32, u64> = BTreeMap::new();
+                let mut role_str = "Primary".to_owned();
+                for (&(k, _), p) in &g.primary_repl {
+                    if k == gkey {
+                        role_str = format!("{:?}", p.role());
+                        total_lsn = total_lsn.saturating_add(p.latest_lsn());
+                        for (&pid, prog) in p.peers() {
+                            *peer_totals.entry(pid).or_insert(0) = peer_totals
+                                .get(&pid)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_add(prog.acked_lsn);
+                        }
+                    }
                 }
+                (role_str, total_lsn, peer_totals.into_iter().collect())
             } else if dg.replica_nodes.contains(&self.node_id) {
                 let lsn = g.replica_repl.get(&gkey).map_or(0, |r| r.applied_lsn);
                 ("Replica".to_owned(), lsn, Vec::new())
@@ -946,7 +966,18 @@ impl ClusterCoordinator {
                     let Ok(mut g) = self.inner.lock() else {
                         return;
                     };
-                    if let Some(prim) = g.primary_repl.get_mut(&gkey) {
+                    if shard_id == CONTROL_LANE {
+                        for (&(k, sid), prim) in &mut g.primary_repl {
+                            if k == gkey {
+                                let _ = prim.handle_ack(ReplAckMsg {
+                                    replica_node_id,
+                                    term_epoch,
+                                    shard_id: sid,
+                                    applied_lsn: 0,
+                                });
+                            }
+                        }
+                    } else if let Some(prim) = g.primary_repl.get_mut(&(gkey, shard_id)) {
                         let _ = prim.handle_ack(ReplAckMsg {
                             replica_node_id,
                             term_epoch,
@@ -975,11 +1006,13 @@ impl ClusterCoordinator {
                 if new_epoch > *entry {
                     *entry = new_epoch;
                 }
-                if let Some(prim) = g.primary_repl.get_mut(&gkey) {
-                    let _ = prim.fence(ReplFenceMsg {
-                        new_epoch,
-                        new_primary_node_id,
-                    });
+                for (&(k, _), prim) in &mut g.primary_repl {
+                    if k == gkey {
+                        let _ = prim.fence(ReplFenceMsg {
+                            new_epoch,
+                            new_primary_node_id,
+                        });
+                    }
                 }
             }
         }
@@ -1005,11 +1038,13 @@ impl ClusterCoordinator {
             }
             if term_epoch > rep.term_epoch {
                 rep.term_epoch = term_epoch;
+                rep.shard_applied_lsn.clear();
             }
+            let prev_shard_lsn = rep.shard_applied_lsn.get(&shard_id).copied().unwrap_or(0);
             let mut recs = Vec::with_capacity(entries.len());
-            let mut next_lsn = rep.applied_lsn;
+            let mut next_lsn = prev_shard_lsn;
             for e in entries {
-                if e.lsn <= rep.applied_lsn {
+                if e.lsn <= prev_shard_lsn {
                     continue;
                 }
                 let Ok(op) = WalOp::from_u8(e.op) else {
@@ -1029,9 +1064,23 @@ impl ClusterCoordinator {
         };
 
         if !records.is_empty() {
-            let target_core = (shard_id as usize) % state.shards.len().max(1);
-            let _ =
-                state.shards[target_core].call(ShardCommand::ReplayWal(records), ProbeKind::None);
+            let n_shards = state.shards.len().max(1);
+            let mut per_core: Vec<Vec<WalRecord>> = (0..n_shards).map(|_| Vec::new()).collect();
+            for rec in records {
+                if let Some(local_core) = route_wal_record_core(&rec, n_shards) {
+                    per_core[local_core].push(rec);
+                } else {
+                    for bucket in &mut per_core {
+                        bucket.push(rec.clone());
+                    }
+                }
+            }
+            for (local_core, batch) in per_core.into_iter().enumerate() {
+                if !batch.is_empty() {
+                    let _ = state.shards[local_core]
+                        .call(ShardCommand::ReplayWal(batch), ProbeKind::None);
+                }
+            }
         }
 
         let ack_target = {
@@ -1039,9 +1088,11 @@ impl ClusterCoordinator {
                 return;
             };
             let rep = g.replica_repl.entry(gkey).or_default();
-            if max_lsn > rep.applied_lsn {
-                rep.applied_lsn = max_lsn;
+            let entry = rep.shard_applied_lsn.entry(shard_id).or_insert(0);
+            if max_lsn > *entry {
+                *entry = max_lsn;
             }
+            rep.applied_lsn = rep.shard_applied_lsn.values().copied().sum();
             g.meta
                 .durable_groups
                 .get(&gkey)
@@ -1050,8 +1101,9 @@ impl ClusterCoordinator {
         };
 
         if let Some(addr) = ack_target {
-            self.pool.send(
+            self.pool.send_lane(
                 &addr,
+                shard_id,
                 &PeerWireMsg::ReplAck {
                     ns_id,
                     partition_id,
@@ -1090,6 +1142,7 @@ impl ClusterCoordinator {
             rep.pending_snapshot.extend(items);
             if chunk.is_last {
                 rep.applied_lsn = chunk.snapshot_lsn;
+                rep.shard_applied_lsn.clear();
                 Some(std::mem::take(&mut rep.pending_snapshot))
             } else {
                 None
@@ -1404,11 +1457,26 @@ impl ClusterCoordinator {
                 max_ep = max_ep.max(dg.term_epoch);
                 if dg.primary_node == self.node_id {
                     any_prim = true;
-                    let prim = inner.primary_repl.entry(gkey).or_insert_with(|| {
+                    let prim = inner.primary_repl.entry((gkey, 0)).or_insert_with(|| {
                         PrimaryShardRepl::new(0, dg.term_epoch, self.backlog_max_bytes)
                     });
-                    if dg.term_epoch > prim.term_epoch() || prim.role() != ReplRole::Primary {
-                        *prim = PrimaryShardRepl::new(0, dg.term_epoch, self.backlog_max_bytes);
+                    let need_reset =
+                        dg.term_epoch > prim.term_epoch() || prim.role() != ReplRole::Primary;
+                    if need_reset {
+                        for (&(k, sid), p) in &mut inner.primary_repl {
+                            if k == gkey {
+                                *p = PrimaryShardRepl::new(
+                                    sid,
+                                    dg.term_epoch,
+                                    self.backlog_max_bytes,
+                                );
+                            }
+                        }
+                        for (&(k, _), lsn) in &mut inner.primary_next_lsn {
+                            if k == gkey {
+                                *lsn = 0;
+                            }
+                        }
                         for (&nid, info) in &inner.meta.nodes {
                             if nid != self.node_id && info.alive {
                                 to_fence.push((
@@ -1423,17 +1491,24 @@ impl ClusterCoordinator {
                             }
                         }
                     }
-                    let snap_lsn = prim.latest_lsn();
+                    let snap_lsn: u64 = inner
+                        .primary_repl
+                        .iter()
+                        .filter(|((k, _), _)| *k == gkey)
+                        .map(|(_, p)| p.latest_lsn())
+                        .sum();
                     let total_parts = inner
                         .meta
                         .namespaces
                         .get(&dg.ns_id)
                         .map_or(1, |e| e.durable_partitions.max(1));
+                    let prim0 = inner.primary_repl.get(&(gkey, 0));
                     for &rid in &dg.replica_nodes {
-                        let needs_catchup = prim
-                            .peers()
-                            .get(&rid)
-                            .is_none_or(|p| p.acked_epoch < dg.term_epoch);
+                        let needs_catchup = prim0.is_none_or(|p| {
+                            p.peers()
+                                .get(&rid)
+                                .is_none_or(|prog| prog.acked_epoch < dg.term_epoch)
+                        });
                         if needs_catchup
                             && let Some(info) = inner.meta.nodes.get(&rid)
                             && info.alive
@@ -1448,11 +1523,15 @@ impl ClusterCoordinator {
                             ));
                         }
                     }
-                } else if let Some(prim) = inner.primary_repl.get_mut(&gkey) {
-                    let _ = prim.fence(ReplFenceMsg {
-                        new_epoch: dg.term_epoch.max(prim.term_epoch() + 1),
-                        new_primary_node_id: dg.primary_node,
-                    });
+                } else {
+                    for (&(k, _), prim) in &mut inner.primary_repl {
+                        if k == gkey {
+                            let _ = prim.fence(ReplFenceMsg {
+                                new_epoch: dg.term_epoch.max(prim.term_epoch() + 1),
+                                new_primary_node_id: dg.primary_node,
+                            });
+                        }
+                    }
                 }
             }
             (max_ep, any_prim, to_fence, to_snap)
@@ -1570,7 +1649,7 @@ impl ClusterCoordinator {
                 ns_id: spec.ns_id.0,
                 partition_id: spec.partition_id,
                 term_epoch: spec.term_epoch,
-                shard_id: 0,
+                shard_id: CONTROL_LANE,
                 snapshot_lsn: spec.snapshot_lsn,
                 chunk_seq: c.chunk_seq,
                 is_last: idx + 1 == total,

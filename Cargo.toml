@@ -1,20 +1,25 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/metatron-core",
-    "crates/metatron-identity",
-    "crates/metatron-config",
-    "crates/metatron-mem",
-    "crates/metatron-wal",
-    "crates/metatron-engine",
-    "crates/metatron-backup",
-    "crates/metatron-observability",
-    "crates/metatron-wire",
-    "crates/metatron-raft",
-    "crates/metatron-repl",
-    "crates/metatron-server",
-    "crates/metatron-ctl",
-    "crates/metatron-sim",
+    # Foundation layer
+    "crates/foundation/core",
+    "crates/foundation/config",
+    "crates/foundation/identity",
+    "crates/foundation/observability",
+    # Storage & per-core engine layer
+    "crates/storage/mem",
+    "crates/storage/wal",
+    "crates/storage/engine",
+    "crates/storage/backup",
+    # Cluster & wire protocol layer
+    "crates/cluster/wire",
+    "crates/cluster/raft",
+    "crates/cluster/repl",
+    # Binaries
+    "bins/server",
+    "bins/ctl",
+    # Deterministic simulation testing
+    "crates/testing/sim",
 ]
 
 [workspace.package]
@@ -24,20 +29,20 @@ rust-version = "1.98"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-metatron-core = { path = "crates/metatron-core" }
-metatron-identity = { path = "crates/metatron-identity" }
-metatron-config = { path = "crates/metatron-config" }
-metatron-mem = { path = "crates/metatron-mem" }
-metatron-wal = { path = "crates/metatron-wal" }
-metatron-engine = { path = "crates/metatron-engine" }
-metatron-backup = { path = "crates/metatron-backup" }
-metatron-observability = { path = "crates/metatron-observability" }
-metatron-wire = { path = "crates/metatron-wire" }
-metatron-raft = { path = "crates/metatron-raft" }
-metatron-repl = { path = "crates/metatron-repl" }
-metatron-server = { path = "crates/metatron-server" }
-metatron-ctl = { path = "crates/metatron-ctl" }
-metatron-sim = { path = "crates/metatron-sim" }
+metatron-core = { path = "crates/foundation/core" }
+metatron-config = { path = "crates/foundation/config" }
+metatron-identity = { path = "crates/foundation/identity" }
+metatron-observability = { path = "crates/foundation/observability" }
+metatron-mem = { path = "crates/storage/mem" }
+metatron-wal = { path = "crates/storage/wal" }
+metatron-engine = { path = "crates/storage/engine" }
+metatron-backup = { path = "crates/storage/backup" }
+metatron-wire = { path = "crates/cluster/wire" }
+metatron-raft = { path = "crates/cluster/raft" }
+metatron-repl = { path = "crates/cluster/repl" }
+metatron-server = { path = "bins/server" }
+metatron-ctl = { path = "bins/ctl" }
+metatron-sim = { path = "crates/testing/sim" }
 
 libc = "0.2"
 io-uring = "0.7"
