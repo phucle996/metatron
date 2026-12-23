@@ -1332,25 +1332,27 @@ impl ClusterCoordinator {
     }
 
     fn reconcile_local_durable_groups(&self, state: &ServerState) {
-        let (max_epoch, any_local_primary, fence_targets) = {
+        let (max_epoch, any_local_primary, fence_targets, snapshot_targets) = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
+            let inner = &mut *g;
             let mut max_ep = 0u64;
             let mut any_prim = false;
             let mut to_fence = Vec::new();
+            let mut to_snap = Vec::new();
 
-            let groups: Vec<_> = g.meta.durable_groups.values().cloned().collect();
+            let groups: Vec<_> = inner.meta.durable_groups.values().cloned().collect();
             for dg in groups {
                 max_ep = max_ep.max(dg.term_epoch);
                 if dg.primary_node == self.node_id {
                     any_prim = true;
-                    let prim = g.primary_repl.entry(dg.ns_id).or_insert_with(|| {
+                    let prim = inner.primary_repl.entry(dg.ns_id).or_insert_with(|| {
                         PrimaryShardRepl::new(0, dg.term_epoch, self.backlog_max_bytes)
                     });
                     if dg.term_epoch > prim.term_epoch() || prim.role() != ReplRole::Primary {
                         *prim = PrimaryShardRepl::new(0, dg.term_epoch, self.backlog_max_bytes);
-                        for (&nid, info) in &g.meta.nodes {
+                        for (&nid, info) in &inner.meta.nodes {
                             if nid != self.node_id && info.alive {
                                 to_fence.push((
                                     info.peer_addr.clone(),
@@ -1363,14 +1365,32 @@ impl ClusterCoordinator {
                             }
                         }
                     }
-                } else if let Some(prim) = g.primary_repl.get_mut(&dg.ns_id) {
+                    let snap_lsn = prim.latest_lsn();
+                    for &rid in &dg.replica_nodes {
+                        let needs_catchup = prim
+                            .peers()
+                            .get(&rid)
+                            .is_none_or(|p| p.acked_epoch < dg.term_epoch);
+                        if needs_catchup
+                            && let Some(info) = inner.meta.nodes.get(&rid)
+                            && info.alive
+                        {
+                            to_snap.push((
+                                NsId(dg.ns_id),
+                                info.peer_addr.clone(),
+                                dg.term_epoch,
+                                snap_lsn,
+                            ));
+                        }
+                    }
+                } else if let Some(prim) = inner.primary_repl.get_mut(&dg.ns_id) {
                     let _ = prim.fence(ReplFenceMsg {
                         new_epoch: dg.term_epoch.max(prim.term_epoch() + 1),
                         new_primary_node_id: dg.primary_node,
                     });
                 }
             }
-            (max_ep, any_prim, to_fence)
+            (max_ep, any_prim, to_fence, to_snap)
         };
 
         for shard in &state.shards {
@@ -1385,6 +1405,10 @@ impl ClusterCoordinator {
 
         for (addr, msg) in fence_targets {
             self.pool.send(&addr, &msg);
+        }
+
+        for (ns_id, addr, term_epoch, snap_lsn) in snapshot_targets {
+            let _ = self.stream_full_snapshot_to_replica(state, ns_id, &addr, term_epoch, snap_lsn);
         }
     }
 
@@ -1430,28 +1454,32 @@ impl ClusterCoordinator {
             chunk_timeout_ms: state.config.backup.chunk_timeout_ms,
             zstd_level: DEFAULT_ZSTD_LEVEL,
         };
+        let mut all_items = Vec::new();
         for shard in &state.shards {
             let sr = shard.call(ShardCommand::ExportSnapshot(Some(ns_id)), ProbeKind::None)?;
             let ShardResponse::Snapshot(items) = sr.result? else {
                 continue;
             };
-            let chunks =
-                metatron_backup::build_core_chunks(shard.core_id() as u16, &items, &chunk_cfg)?;
-            let total = chunks.len();
-            for (idx, c) in chunks.into_iter().enumerate() {
-                let msg = PeerWireMsg::ReplSnapshot {
-                    ns_id: ns_id.0,
-                    term_epoch,
-                    shard_id: c.core_id,
-                    snapshot_lsn,
-                    chunk_seq: c.chunk_seq,
-                    is_last: idx + 1 == total,
-                    raw_len: c.raw_len,
-                    crc32c: c.crc32c,
-                    compressed: c.compressed,
-                };
-                self.pool.send(replica_peer_addr, &msg);
-            }
+            all_items.extend(items);
+        }
+        if all_items.is_empty() {
+            return Ok(());
+        }
+        let chunks = metatron_backup::build_core_chunks(0, &all_items, &chunk_cfg)?;
+        let total = chunks.len();
+        for (idx, c) in chunks.into_iter().enumerate() {
+            let msg = PeerWireMsg::ReplSnapshot {
+                ns_id: ns_id.0,
+                term_epoch,
+                shard_id: 0,
+                snapshot_lsn,
+                chunk_seq: c.chunk_seq,
+                is_last: idx + 1 == total,
+                raw_len: c.raw_len,
+                crc32c: c.crc32c,
+                compressed: c.compressed,
+            };
+            self.pool.send(replica_peer_addr, &msg);
         }
         Ok(())
     }
