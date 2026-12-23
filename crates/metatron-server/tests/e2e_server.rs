@@ -1538,6 +1538,7 @@ fn three_node_cluster_rbac_sync_ephemeral_slots_and_durable_failover() {
             },
             replication_mode: ReplicationMode::None,
             replication_factor: 1,
+            durable_partitions: 1,
         },
     );
     leader_root.call_ok(
@@ -1553,6 +1554,7 @@ fn three_node_cluster_rbac_sync_ephemeral_slots_and_durable_failover() {
             },
             replication_mode: ReplicationMode::SemiSync,
             replication_factor: 2,
+            durable_partitions: 1,
         },
     );
     let app_perms = PermMask::READ.union(PermMask::WRITE).union(PermMask::QUEUE);
@@ -1768,6 +1770,7 @@ fn three_node_cluster_rbac_sync_ephemeral_slots_and_durable_failover() {
         0,
         &ClusterPromoteReq {
             ns_id: NsId(21),
+            partition_id: 0,
             new_primary: rep_id,
             min_epoch: dg.term_epoch,
         },
@@ -1839,6 +1842,93 @@ fn three_node_cluster_rbac_sync_ephemeral_slots_and_durable_failover() {
     assert_eq!(job.payload, b"ship-100");
     assert!(job.fencing_token > lease1.fencing_token);
     assert!(decode_fencing_epoch(job.fencing_token) > epoch1);
+
+    // 7. Verify 3-partition Durable namespace spreads Primaries across all 3 live nodes + concurrent Group Commit
+    leader_root.call_ok(
+        MtrOp::NsCreate,
+        0,
+        &NsCreateReq {
+            spec: NamespaceSpec {
+                ns_id: NsId(22),
+                name: "durable-sharded".into(),
+                mode: NamespaceMode::Durable,
+                ram_limit_bytes: 16 * 1024 * 1024,
+                default_ttl_ms: 60_000,
+            },
+            replication_mode: ReplicationMode::SemiSync,
+            replication_factor: 2,
+            durable_partitions: 3,
+        },
+    );
+    leader_root.call_ok(
+        MtrOp::UserGrant,
+        0,
+        &UserGrantReq {
+            username: "svc_app".into(),
+            password: None,
+            ns_id: NsId(22),
+            perms: app_perms,
+        },
+    );
+    std::thread::sleep(Duration::from_millis(120));
+
+    let slots_after = ClusterSlotsResp::decode(
+        &leader_root
+            .call_raw(MtrOp::ClusterSlots, 0, 0, Vec::new())
+            .payload,
+    )
+    .unwrap();
+    let ns22_routes: Vec<_> = slots_after
+        .durable_routes
+        .iter()
+        .filter(|r| r.ns_id == NsId(22))
+        .collect();
+    assert_eq!(ns22_routes.len(), 3);
+    let unique_primaries: std::collections::BTreeSet<u32> =
+        ns22_routes.iter().map(|r| r.primary_node).collect();
+    assert_eq!(
+        unique_primaries.len(),
+        3,
+        "3-partition Durable ns must spread Primaries across all 3 live nodes"
+    );
+
+    // Concurrent multi-thread writes exercising WAL Group Commit + parallel batched SemiSync
+    let mut workers = Vec::new();
+    for tid in 0..4usize {
+        let target_addr = rep_addr;
+        workers.push(std::thread::spawn(move || {
+            let mut c = TestClient::connect(target_addr);
+            c.auth(21, "svc_app", "app-secret-123").unwrap();
+            for i in 0..8usize {
+                c.call_ok(
+                    MtrOp::Set,
+                    0,
+                    &SetReq {
+                        key: format!("gc:{tid}:{i}").into_bytes(),
+                        value: format!("v:{tid}:{i}").into_bytes(),
+                        ttl_ms: 60_000,
+                        pinned: false,
+                    },
+                );
+            }
+        }));
+    }
+    for w in workers {
+        w.join().unwrap();
+    }
+    let gc_val = ValueResp::decode(
+        &rep_client
+            .call_ok(
+                MtrOp::Get,
+                0,
+                &KeyReq {
+                    key: b"gc:3:7".to_vec(),
+                },
+            )
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(gc_val.value.as_deref(), Some(b"v:3:7".as_slice()));
 
     s1.shutdown();
     s2.shutdown();

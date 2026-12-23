@@ -7,6 +7,39 @@ pub const MTR1_MAGIC: [u8; 4] = *b"MTR1";
 pub const MTR1_VERSION: u16 = 1;
 pub const MTR1_HEADER_LEN: usize = 32;
 pub const MTR1_MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
+pub const CLUSTER_SLOTS: usize = 1024;
+
+#[inline]
+pub const fn fast_hash_u64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^ (x >> 33)
+}
+
+#[inline]
+pub fn fast_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ (bytes.len() as u64);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        h = (h ^ w).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+    }
+    for &b in rem {
+        h = (h ^ (b as u64)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+    }
+    fast_hash_u64(h)
+}
+
+#[inline]
+pub fn route_key_slot(ns_id: u32, key: &[u8]) -> u16 {
+    let kh = fast_hash_bytes(key);
+    let h = fast_hash_u64(kh ^ ((ns_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+    (h & ((CLUSTER_SLOTS as u64) - 1)) as u16
+}
 
 pub const FLAG_ZSTD: u32 = 1 << 0;
 pub const FLAG_ANALYZE: u32 = 1 << 1;

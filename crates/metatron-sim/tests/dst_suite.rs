@@ -1545,11 +1545,13 @@ fn cluster_raft_partition_rbac_and_durable_failover() {
             spec: SimHarness::make_ns(20, NamespaceMode::Ephemeral, 8 * 1024 * 1024, 60_000),
             replication_mode: ReplicationMode::SemiSync,
             replication_factor: 3,
+            durable_partitions: 3,
         },
         MetaCommand::CreateNamespace {
             spec: SimHarness::make_ns(21, NamespaceMode::Durable, 8 * 1024 * 1024, 60_000),
             replication_mode: ReplicationMode::SemiSync,
             replication_factor: 2,
+            durable_partitions: 3,
         },
         MetaCommand::UpsertUserGrant {
             username: "central_app".into(),
@@ -1590,7 +1592,7 @@ fn cluster_raft_partition_rbac_and_durable_failover() {
     }
 
     // 3. Partition old leader -> majority elects new leader & reassigns Ephemeral slots + fails over Durable group
-    let orig_group = states[&leader_id].durable_groups[&21].clone();
+    let orig_group = states[&leader_id].durable_group(21, 0).unwrap().clone();
     let old_primary = orig_group.primary_node;
     partitioned_node = Some(old_primary);
     pump(&mut nodes, &mut states, &mut rng, partitioned_node, 0, 80);
@@ -1619,7 +1621,7 @@ fn cluster_raft_partition_rbac_and_durable_failover() {
             .iter()
             .all(|&o| o != old_primary && o != 0)
     );
-    let new_group = &after_failover.durable_groups[&21];
+    let new_group = after_failover.durable_group(21, 0).unwrap();
     assert_ne!(new_group.primary_node, old_primary);
     assert!(new_group.term_epoch > orig_group.term_epoch);
 

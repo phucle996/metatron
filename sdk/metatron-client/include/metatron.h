@@ -31,6 +31,7 @@ extern "C" {
 #define MTR_BITOP_ANDNOT 4
 
 typedef struct MetatronHandle MetatronHandle;
+typedef struct MetatronClusterHandle MetatronClusterHandle;
 
 typedef struct MtrBytes {
     uint8_t *ptr;
@@ -327,6 +328,39 @@ int32_t mtr_last_analyze(
 void mtr_free_bytes(MtrBytes bytes);
 const char *mtr_last_error(const MetatronHandle *h);
 void mtr_close(MetatronHandle *h);
+
+/* Smart Cluster Client (auto-routing, auto-redirect on MOVED/NOT_LEADER, auto-failover) */
+MetatronClusterHandle *mtr_cluster_connect(
+    const char *seeds_csv,
+    uint32_t ns_id,
+    const char *user,
+    const char *pass
+);
+void mtr_cluster_set_read_replica(MetatronClusterHandle *h, uint8_t enabled);
+int32_t mtr_cluster_get(
+    MetatronClusterHandle *h,
+    const uint8_t *key,
+    size_t key_len,
+    uint8_t *out_found,
+    MtrBytes *out_val
+);
+int32_t mtr_cluster_set(
+    MetatronClusterHandle *h,
+    const uint8_t *key,
+    size_t key_len,
+    const uint8_t *val,
+    size_t val_len,
+    uint64_t ttl_ms,
+    uint8_t pinned
+);
+int32_t mtr_cluster_del(
+    MetatronClusterHandle *h,
+    const uint8_t *key,
+    size_t key_len,
+    uint8_t *out_deleted
+);
+const char *mtr_cluster_last_error(const MetatronClusterHandle *h);
+void mtr_cluster_close(MetatronClusterHandle *h);
 
 #ifdef __cplusplus
 }

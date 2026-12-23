@@ -3,6 +3,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use crate::client::MetatronClient;
+use crate::cluster::{MetatronClusterClient, ReadPreference};
 use crate::error::Error;
 use crate::payload::{BitMaskReq, BitOpReq, QAckReq, QEnqueueReq};
 use crate::wire::{BitOpKind, JobPriority};
@@ -1314,5 +1315,213 @@ pub unsafe extern "C" fn mtr_close(h: *mut MetatronHandle) {
         return;
     }
     // SAFETY: `h` was allocated by `Box::into_raw` in `mtr_connect` and is freed at most once.
+    drop(unsafe { Box::from_raw(h) });
+}
+
+pub struct MetatronClusterHandle {
+    client: MetatronClusterClient,
+    last_error: CString,
+}
+
+unsafe fn cluster_handle_mut<'a>(
+    h: *mut MetatronClusterHandle,
+) -> std::result::Result<&'a mut MetatronClusterHandle, i32> {
+    if h.is_null() {
+        set_tls_error("null MetatronClusterHandle");
+        return Err(MTR_ERR_INVALID_ARG);
+    }
+    // SAFETY: Caller guarantees `h` came from `mtr_cluster_connect` and is exclusively accessed.
+    Ok(unsafe { &mut *h })
+}
+
+fn record_cluster_error(handle: &mut MetatronClusterHandle, err: &Error) -> i32 {
+    let msg = err.to_string();
+    let cstr = CString::new(msg.replace('\0', " ")).unwrap_or_default();
+    handle.last_error = cstr;
+    set_tls_error(&msg);
+    -(i32::from(err.code()))
+}
+
+/// # Safety
+/// `seeds_csv`, `user`, and `pass` must be valid NUL-terminated UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_cluster_connect(
+    seeds_csv: *const c_char,
+    ns_id: u32,
+    user: *const c_char,
+    pass: *const c_char,
+) -> *mut MetatronClusterHandle {
+    // SAFETY: Caller guarantees valid NUL-terminated C strings.
+    let (Ok(seeds_str), Ok(user_str), Ok(pass_str)) = (
+        unsafe { cstr_arg(seeds_csv, "seeds_csv") },
+        unsafe { cstr_arg(user, "user") },
+        unsafe { cstr_arg(pass, "pass") },
+    ) else {
+        return ptr::null_mut();
+    };
+    let seeds: Vec<&str> = seeds_str
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    match MetatronClusterClient::connect(&seeds, ns_id, user_str, pass_str) {
+        Ok(client) => Box::into_raw(Box::new(MetatronClusterHandle {
+            client,
+            last_error: CString::default(),
+        })),
+        Err(err) => {
+            set_tls_error(&err.to_string());
+            ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `h` must be a valid handle from `mtr_cluster_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_cluster_set_read_replica(h: *mut MetatronClusterHandle, enabled: u8) {
+    // SAFETY: Validated inside `cluster_handle_mut`.
+    if let Ok(handle) = unsafe { cluster_handle_mut(h) } {
+        handle.client.set_read_preference(if enabled != 0 {
+            ReadPreference::PreferReplica
+        } else {
+            ReadPreference::PrimaryOnly
+        });
+    }
+}
+
+/// # Safety
+/// `h`, `key`, `out_found`, and `out_val` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_cluster_get(
+    h: *mut MetatronClusterHandle,
+    key: *const u8,
+    key_len: usize,
+    out_found: *mut u8,
+    out_val: *mut MtrBytes,
+) -> i32 {
+    // SAFETY: Validated inside `cluster_handle_mut`.
+    let handle = match unsafe { cluster_handle_mut(h) } {
+        Ok(x) => x,
+        Err(rc) => return rc,
+    };
+    if out_found.is_null() || out_val.is_null() {
+        return record_cluster_error(
+            handle,
+            &Error::InvalidArgument("null output pointer".into()),
+        );
+    }
+    // SAFETY: Caller guarantees `key..key+key_len` is readable.
+    let key_slice = match unsafe { bytes_arg(key, key_len, "key") } {
+        Ok(s) => s,
+        Err(err) => return record_cluster_error(handle, &err),
+    };
+    match handle.client.get(key_slice) {
+        Ok(Some(val)) => {
+            // SAFETY: Non-null output pointers verified above.
+            unsafe {
+                *out_found = 1;
+                *out_val = MtrBytes::from_vec(val);
+            }
+            MTR_OK
+        }
+        Ok(None) => {
+            // SAFETY: Non-null output pointers verified above.
+            unsafe {
+                *out_found = 0;
+                *out_val = MtrBytes::empty();
+            }
+            MTR_OK
+        }
+        Err(err) => record_cluster_error(handle, &err),
+    }
+}
+
+/// # Safety
+/// `h`, `key`, and `val` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_cluster_set(
+    h: *mut MetatronClusterHandle,
+    key: *const u8,
+    key_len: usize,
+    val: *const u8,
+    val_len: usize,
+    ttl_ms: u64,
+    pinned: u8,
+) -> i32 {
+    // SAFETY: Validated inside `cluster_handle_mut`.
+    let handle = match unsafe { cluster_handle_mut(h) } {
+        Ok(x) => x,
+        Err(rc) => return rc,
+    };
+    // SAFETY: Caller guarantees slices are readable.
+    let k = match unsafe { bytes_arg(key, key_len, "key") } {
+        Ok(s) => s,
+        Err(err) => return record_cluster_error(handle, &err),
+    };
+    let v = match unsafe { bytes_arg(val, val_len, "val") } {
+        Ok(s) => s,
+        Err(err) => return record_cluster_error(handle, &err),
+    };
+    match handle.client.set(k, v, ttl_ms, pinned != 0) {
+        Ok(_) => MTR_OK,
+        Err(err) => record_cluster_error(handle, &err),
+    }
+}
+
+/// # Safety
+/// `h`, `key`, and `out_deleted` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_cluster_del(
+    h: *mut MetatronClusterHandle,
+    key: *const u8,
+    key_len: usize,
+    out_deleted: *mut u8,
+) -> i32 {
+    // SAFETY: Validated inside `cluster_handle_mut`.
+    let handle = match unsafe { cluster_handle_mut(h) } {
+        Ok(x) => x,
+        Err(rc) => return rc,
+    };
+    if out_deleted.is_null() {
+        return record_cluster_error(handle, &Error::InvalidArgument("null out_deleted".into()));
+    }
+    // SAFETY: Caller guarantees `key..key+key_len` is readable.
+    let key_slice = match unsafe { bytes_arg(key, key_len, "key") } {
+        Ok(s) => s,
+        Err(err) => return record_cluster_error(handle, &err),
+    };
+    match handle.client.del(key_slice) {
+        Ok(del) => {
+            // SAFETY: Non-null verified above.
+            unsafe {
+                *out_deleted = u8::from(del);
+            }
+            MTR_OK
+        }
+        Err(err) => record_cluster_error(handle, &err),
+    }
+}
+
+/// # Safety
+/// `h` must be null or a valid handle from `mtr_cluster_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_cluster_last_error(h: *const MetatronClusterHandle) -> *const c_char {
+    if !h.is_null() {
+        // SAFETY: Caller guarantees `h` is a valid non-null handle.
+        let handle = unsafe { &*h };
+        return handle.last_error.as_ptr();
+    }
+    TLS_LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+/// # Safety
+/// `h` must be null or a valid handle from `mtr_cluster_connect` not already closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtr_cluster_close(h: *mut MetatronClusterHandle) {
+    if h.is_null() {
+        return;
+    }
+    // SAFETY: `h` was allocated by `Box::into_raw` in `mtr_cluster_connect`.
     drop(unsafe { Box::from_raw(h) });
 }

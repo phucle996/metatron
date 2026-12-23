@@ -9,7 +9,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -81,12 +81,14 @@ impl MetatronServer {
         let slowlog = Arc::new(RwLock::new(SlowQueryRing::new(slowlog_threshold_us)));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
+        let cluster_slot = Arc::new(OnceLock::new());
         let shard_hosts = spawn_shards(
             &config,
             hw,
             &initial_namespaces,
             Arc::clone(&pressure),
             Arc::clone(&metrics),
+            Arc::clone(&cluster_slot),
             Arc::clone(&stop_flag),
         )?;
 
@@ -100,7 +102,7 @@ impl MetatronServer {
             config: config.clone(),
             hw,
             sealer,
-            cluster: std::sync::OnceLock::new(),
+            cluster: cluster_slot,
             shutdown_flag: Arc::clone(&stop_flag),
             boot_ms: epoch_millis(),
             slowlog_threshold_us,

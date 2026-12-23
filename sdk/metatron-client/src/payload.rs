@@ -1793,10 +1793,20 @@ pub struct ClusterNodeEndpoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurablePartitionRoute {
+    pub ns_id: u32,
+    pub partition_id: u16,
+    pub total_partitions: u16,
+    pub primary_node: u32,
+    pub replica_nodes: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterSlotsResp {
     pub topology_epoch: u64,
     pub slot_owners: Vec<u32>,
     pub nodes: Vec<ClusterNodeEndpoint>,
+    pub durable_routes: Vec<DurablePartitionRoute>,
 }
 
 impl WirePayload for ClusterSlotsResp {
@@ -1812,6 +1822,17 @@ impl WirePayload for ClusterSlotsResp {
             w.write_u32(n.node_id);
             w.write_str(&n.client_addr)?;
             w.write_bool(n.alive);
+        }
+        w.write_len(self.durable_routes.len())?;
+        for r in &self.durable_routes {
+            w.write_u32(r.ns_id);
+            w.write_u16(r.partition_id);
+            w.write_u16(r.total_partitions.max(1));
+            w.write_u32(r.primary_node);
+            w.write_len(r.replica_nodes.len())?;
+            for &rid in &r.replica_nodes {
+                w.write_u32(rid);
+            }
         }
         w.finish()
     }
@@ -1836,11 +1857,35 @@ impl WirePayload for ClusterSlotsResp {
                 alive,
             });
         }
+        let mut durable_routes = Vec::new();
+        if r.remaining() > 0 {
+            let d_count = r.read_count(16)?;
+            durable_routes.reserve(d_count);
+            for _ in 0..d_count {
+                let ns_id = r.read_u32()?;
+                let partition_id = r.read_u16()?;
+                let total_partitions = r.read_u16()?.max(1);
+                let primary_node = r.read_u32()?;
+                let rc = r.read_count(4)?;
+                let mut replica_nodes = Vec::with_capacity(rc);
+                for _ in 0..rc {
+                    replica_nodes.push(r.read_u32()?);
+                }
+                durable_routes.push(DurablePartitionRoute {
+                    ns_id,
+                    partition_id,
+                    total_partitions,
+                    primary_node,
+                    replica_nodes,
+                });
+            }
+        }
         r.finish()?;
         Ok(Self {
             topology_epoch,
             slot_owners,
             nodes,
+            durable_routes,
         })
     }
 }

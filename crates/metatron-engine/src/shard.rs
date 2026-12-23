@@ -111,8 +111,10 @@ pub struct CoreShard {
     pub(crate) fencing_epoch: u64,
     pub(crate) next_fencing_token: u64,
     pub(crate) capture_wal: bool,
+    pub(crate) wal_defer_commit: bool,
+    pub(crate) wal_partition: u16,
     pub(crate) next_repl_lsn: u64,
-    pub(crate) captured_wal: Vec<metatron_wal::WalRecord>,
+    pub(crate) captured_wal: Vec<(u16, metatron_wal::WalRecord)>,
     fired_timers: Vec<TimerEntry>,
     pub(crate) wal_buf: Vec<u8>,
 }
@@ -175,6 +177,8 @@ impl CoreShard {
             fencing_epoch: 0,
             next_fencing_token: 1,
             capture_wal: false,
+            wal_defer_commit: false,
+            wal_partition: 0,
             next_repl_lsn: 1,
             captured_wal: Vec::new(),
             fired_timers: Vec::with_capacity(64),
@@ -204,7 +208,37 @@ impl CoreShard {
     }
 
     #[inline]
+    pub fn set_wal_defer_commit(&mut self, defer: bool) {
+        self.wal_defer_commit = defer;
+    }
+
+    #[inline]
+    pub fn set_wal_partition(&mut self, partition_id: u16) {
+        self.wal_partition = partition_id;
+    }
+
+    #[inline]
+    pub fn wal_has_uncommitted(&self) -> bool {
+        self.wal.as_ref().is_some_and(|w| w.staging_used() > 0)
+    }
+
+    #[inline]
+    pub fn wal_staging_used(&self) -> usize {
+        self.wal.as_ref().map_or(0, WalWriter::staging_used)
+    }
+
+    #[inline]
+    pub fn has_captured_wal(&self) -> bool {
+        !self.captured_wal.is_empty()
+    }
+
+    #[inline]
     pub fn drain_captured_wal(&mut self) -> Vec<metatron_wal::WalRecord> {
+        self.captured_wal.drain(..).map(|(_, r)| r).collect()
+    }
+
+    #[inline]
+    pub fn drain_captured_wal_partitioned(&mut self) -> Vec<(u16, metatron_wal::WalRecord)> {
         std::mem::take(&mut self.captured_wal)
     }
 
@@ -260,7 +294,14 @@ impl CoreShard {
 
     pub fn wal_flush(&mut self) -> Result<u64> {
         match self.wal.as_mut() {
-            Some(wal) => wal.commit(),
+            Some(wal) => {
+                let had_staged = wal.staging_used() > 0;
+                let lsn = wal.commit()?;
+                if had_staged {
+                    self.metrics.uring_commits.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(lsn)
+            }
             None => Ok(0),
         }
     }
@@ -525,23 +566,30 @@ impl CoreShard {
         probe: &mut P,
     ) -> Result<()> {
         let lsn = if let Some(wal) = self.wal.as_mut() {
-            let start = Instant::now();
-            let lsn = wal.append_and_commit(ns_id, op, &self.wal_buf)?;
-            probe.add_wal_commit_us(start.elapsed().as_micros() as u64);
-            self.metrics.uring_commits.fetch_add(1, Ordering::Relaxed);
-            lsn
+            if self.wal_defer_commit {
+                wal.stage(ns_id, op, &self.wal_buf)?
+            } else {
+                let start = Instant::now();
+                let lsn = wal.append_and_commit(ns_id, op, &self.wal_buf)?;
+                probe.add_wal_commit_us(start.elapsed().as_micros() as u64);
+                self.metrics.uring_commits.fetch_add(1, Ordering::Relaxed);
+                lsn
+            }
         } else {
             let lsn = self.next_repl_lsn;
             self.next_repl_lsn = self.next_repl_lsn.saturating_add(1);
             lsn
         };
         if self.capture_wal {
-            self.captured_wal.push(metatron_wal::WalRecord {
-                lsn,
-                ns_id,
-                op,
-                payload: self.wal_buf.clone(),
-            });
+            self.captured_wal.push((
+                self.wal_partition,
+                metatron_wal::WalRecord {
+                    lsn,
+                    ns_id,
+                    op,
+                    payload: self.wal_buf.clone(),
+                },
+            ));
         }
         Ok(())
     }
@@ -557,12 +605,15 @@ impl CoreShard {
             lsn
         };
         if self.capture_wal {
-            self.captured_wal.push(metatron_wal::WalRecord {
-                lsn,
-                ns_id,
-                op,
-                payload: self.wal_buf.clone(),
-            });
+            self.captured_wal.push((
+                self.wal_partition,
+                metatron_wal::WalRecord {
+                    lsn,
+                    ns_id,
+                    op,
+                    payload: self.wal_buf.clone(),
+                },
+            ));
         }
         Ok(())
     }

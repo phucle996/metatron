@@ -43,10 +43,10 @@ Commands:
   ping
   status
   slowlog
-  ns create <id> <name> --mode <ephemeral|durable> --ram-mb <u64> --default-ttl-ms <u64> [--repl-mode <none|async|semisync>] [--rf <u8>]
+  ns create <id> <name> --mode <ephemeral|durable> --ram-mb <u64> --default-ttl-ms <u64> [--repl-mode <none|async|semisync>] [--rf <u8>] [--partitions <u16>]
   ns drop <id> | ns list | ns stats
   cluster status | cluster slots | cluster join <node_id> <client_addr> <peer_addr> [--cores <u16>]
-  cluster leave <node_id> | cluster promote <ns_id> <new_primary> [--min-epoch <u64>] | repl status
+  cluster leave <node_id> | cluster promote <ns_id> <new_primary> [--partition <u16>] [--min-epoch <u64>] | repl status
   user grant <username> --ns <id> --perms <READ,WRITE,...> [--password <pw>]
   user revoke <username> --ns <id>
   kv get <key> | kv set <key> <val> [--ttl-ms <u64>] [--pinned] | kv del <key>
@@ -434,8 +434,9 @@ pub fn format_mtr_response(cmd: &Command, frame: &MtrFrame) -> Result<String> {
             for g in &resp.durable_groups {
                 let _ = write!(
                     out,
-                    "\ndurable_ns={} epoch={} primary={} replicas={:?} mode={:?} rf={}",
+                    "\ndurable_ns={} part={} epoch={} primary={} replicas={:?} mode={:?} rf={}",
                     g.ns_id.0,
+                    g.partition_id,
                     g.term_epoch,
                     g.primary_node,
                     g.replica_nodes,
@@ -448,10 +449,11 @@ pub fn format_mtr_response(cmd: &Command, frame: &MtrFrame) -> Result<String> {
         Command::ClusterSlots => {
             let resp = ClusterSlotsResp::decode(&frame.payload)?;
             Ok(format!(
-                "topology_epoch={} slots={} nodes={}",
+                "topology_epoch={} slots={} nodes={} durable_routes={}",
                 resp.topology_epoch,
                 resp.slot_owners.len(),
-                resp.nodes.len()
+                resp.nodes.len(),
+                resp.durable_routes.len()
             ))
         }
         Command::ReplStatus => {
@@ -463,8 +465,14 @@ pub fn format_mtr_response(cmd: &Command, frame: &MtrFrame) -> Result<String> {
             for g in &resp.groups {
                 let _ = write!(
                     out,
-                    "\nns={} epoch={} role={} primary={} local_lsn={} peers={:?}",
-                    g.ns_id.0, g.term_epoch, g.role, g.primary_node, g.local_lsn, g.peer_lsns
+                    "\nns={} part={} epoch={} role={} primary={} local_lsn={} peers={:?}",
+                    g.ns_id.0,
+                    g.partition_id,
+                    g.term_epoch,
+                    g.role,
+                    g.primary_node,
+                    g.local_lsn,
+                    g.peer_lsns
                 );
             }
             Ok(out)
@@ -806,6 +814,7 @@ fn parse_ns(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -> Res
             let mut default_ttl_ms = None;
             let mut replication_mode = ReplicationMode::None;
             let mut replication_factor = 1u8;
+            let mut durable_partitions = 1u16;
 
             while let Some(arg) = cur.peek() {
                 let (flag, inline) = split_flag(arg);
@@ -854,6 +863,13 @@ fn parse_ns(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -> Res
                         replication_factor =
                             parse_num::<u8>(&cur.take_flag("--rf", inline)?, "--rf")?.max(1);
                     }
+                    "--partitions" => {
+                        durable_partitions = parse_num::<u16>(
+                            &cur.take_flag("--partitions", inline)?,
+                            "--partitions",
+                        )?
+                        .max(1);
+                    }
                     _ => {
                         return Err(MetatronError::InvalidArgument(format!(
                             "unexpected argument for ns create: {arg}"
@@ -886,6 +902,7 @@ fn parse_ns(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -> Res
                 spec,
                 replication_mode,
                 replication_factor,
+                durable_partitions,
             }))
         }
         "drop" => {
@@ -1850,6 +1867,7 @@ fn parse_cluster(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -
         "promote" => {
             let ns_id = NsId(parse_num::<u32>(&cur.next_required("ns_id")?, "ns_id")?);
             let new_primary = parse_num::<u32>(&cur.next_required("new_primary")?, "new_primary")?;
+            let mut partition_id = 0u16;
             let mut min_epoch = 0u64;
             while let Some(arg) = cur.peek() {
                 let (flag, inline) = split_flag(arg);
@@ -1857,6 +1875,12 @@ fn parse_cluster(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -
                     continue;
                 }
                 match flag {
+                    "--partition" => {
+                        partition_id = parse_num::<u16>(
+                            &cur.take_flag("--partition", inline)?,
+                            "--partition",
+                        )?;
+                    }
                     "--min-epoch" => {
                         min_epoch = parse_num::<u64>(
                             &cur.take_flag("--min-epoch", inline)?,
@@ -1872,6 +1896,7 @@ fn parse_cluster(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -
             }
             Ok(Command::ClusterPromote(ClusterPromoteReq {
                 ns_id,
+                partition_id,
                 new_primary,
                 min_epoch,
             }))

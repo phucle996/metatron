@@ -1231,3 +1231,240 @@ fn bitmask_client_and_ffi_roundtrip() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn smart_cluster_client_auto_redirect_and_mget_mset() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use crate::ffi::{
+        mtr_cluster_close, mtr_cluster_connect, mtr_cluster_get, mtr_cluster_set,
+        mtr_cluster_set_read_replica,
+    };
+    use crate::{
+        CLUSTER_SLOTS, ClusterNodeEndpoint, ClusterSlotsResp, ErrResp, MetatronClusterClient,
+        ReadPreference, route_key_slot,
+    };
+
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr1 = l1.local_addr().unwrap().to_string();
+    let addr2 = l2.local_addr().unwrap().to_string();
+
+    let store1: Arc<Mutex<BTreeMap<Vec<u8>, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let store2: Arc<Mutex<BTreeMap<Vec<u8>, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let moved_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let spawn_node = |listener: TcpListener,
+                      node_id: u32,
+                      a1: String,
+                      a2: String,
+                      store: Arc<Mutex<BTreeMap<Vec<u8>, Vec<u8>>>>,
+                      moved_flag: Arc<std::sync::atomic::AtomicBool>| {
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let a1 = a1.clone();
+                let a2 = a2.clone();
+                let store = Arc::clone(&store);
+                let moved_flag = Arc::clone(&moved_flag);
+                thread::spawn(move || {
+                    let mut sock = stream;
+                    while let Ok(Some(req)) = read_frame(&mut sock) {
+                        let (op, payload) = match req.header.opcode {
+                            MtrOp::Auth => (
+                                MtrOp::Ok,
+                                AuthResp {
+                                    ns_id: req.header.ns_id,
+                                    perms: PERM_ALL,
+                                }
+                                .encode()
+                                .unwrap(),
+                            ),
+                            MtrOp::ClusterSlots => {
+                                let owners: Vec<u32> = (0..CLUSTER_SLOTS)
+                                    .map(|s| if s % 2 == 0 { 1 } else { 2 })
+                                    .collect();
+                                (
+                                    MtrOp::Ok,
+                                    ClusterSlotsResp {
+                                        topology_epoch: 5,
+                                        slot_owners: owners,
+                                        nodes: vec![
+                                            ClusterNodeEndpoint {
+                                                node_id: 1,
+                                                client_addr: a1.clone(),
+                                                alive: true,
+                                            },
+                                            ClusterNodeEndpoint {
+                                                node_id: 2,
+                                                client_addr: a2.clone(),
+                                                alive: true,
+                                            },
+                                        ],
+                                        durable_routes: Vec::new(),
+                                    }
+                                    .encode()
+                                    .unwrap(),
+                                )
+                            }
+                            MtrOp::Set => {
+                                let r = SetReq::decode(&req.payload).unwrap();
+                                let slot = route_key_slot(req.header.ns_id, &r.key);
+                                if node_id == 1
+                                    && r.key == b"redirect-me"
+                                    && !moved_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    let err = ErrResp {
+                                        code: 301,
+                                        message: format!("MOVED 6 {slot} {a2}"),
+                                    };
+                                    (MtrOp::Err, err.encode().unwrap())
+                                } else {
+                                    store.lock().unwrap().insert(r.key, r.value);
+                                    (
+                                        MtrOp::Ok,
+                                        BoolResp {
+                                            ok: true,
+                                            analyze_bytes: None,
+                                        }
+                                        .encode()
+                                        .unwrap(),
+                                    )
+                                }
+                            }
+                            MtrOp::Get => {
+                                let r = KeyReq::decode(&req.payload).unwrap();
+                                let v = store.lock().unwrap().get(&r.key).cloned();
+                                (
+                                    MtrOp::Ok,
+                                    ValueResp {
+                                        value: v,
+                                        analyze_bytes: None,
+                                    }
+                                    .encode()
+                                    .unwrap(),
+                                )
+                            }
+                            MtrOp::MSet => {
+                                let r = MSetReq::decode(&req.payload).unwrap();
+                                let mut s = store.lock().unwrap();
+                                for item in r.items {
+                                    s.insert(item.key, item.value);
+                                }
+                                (
+                                    MtrOp::Ok,
+                                    BoolResp {
+                                        ok: true,
+                                        analyze_bytes: None,
+                                    }
+                                    .encode()
+                                    .unwrap(),
+                                )
+                            }
+                            MtrOp::MGet => {
+                                let r = MGetReq::decode(&req.payload).unwrap();
+                                let s = store.lock().unwrap();
+                                let vals = r.keys.iter().map(|k| s.get(k).cloned()).collect();
+                                (
+                                    MtrOp::Ok,
+                                    MGetResp {
+                                        values: vals,
+                                        analyze_bytes: None,
+                                    }
+                                    .encode()
+                                    .unwrap(),
+                                )
+                            }
+                            _ => (MtrOp::Ok, Vec::new()),
+                        };
+                        let _ = write_frame(
+                            &mut sock,
+                            &MtrFrame::new(op, 0, req.header.req_id, req.header.ns_id, payload),
+                        );
+                    }
+                });
+            }
+        });
+    };
+
+    spawn_node(
+        l1,
+        1,
+        addr1.clone(),
+        addr2.clone(),
+        Arc::clone(&store1),
+        Arc::clone(&moved_once),
+    );
+    spawn_node(
+        l2,
+        2,
+        addr1.clone(),
+        addr2.clone(),
+        Arc::clone(&store2),
+        Arc::clone(&moved_once),
+    );
+
+    let mut cluster = MetatronClusterClient::connect(&[&addr1, &addr2], 10, "app", "pw").unwrap();
+    assert_eq!(cluster.topology_epoch(), 5);
+    assert_eq!(cluster.node_count(), 2);
+    cluster.set_read_preference(ReadPreference::PrimaryOnly);
+
+    // Multi-node MSET & MGET across both even and odd slots (zero CROSSSLOT)
+    let mut items = Vec::new();
+    let mut keys = Vec::new();
+    for i in 0..20u32 {
+        let k = format!("cluster:key:{i}").into_bytes();
+        let v = format!("val:{i}").into_bytes();
+        keys.push(k.clone());
+        items.push(SetReq {
+            key: k,
+            value: v,
+            ttl_ms: 60_000,
+            pinned: false,
+        });
+    }
+    assert!(cluster.mset(&items).unwrap());
+    let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+    let got = cluster.mget(&key_refs).unwrap();
+    for (i, val) in got.iter().enumerate() {
+        assert_eq!(val.as_deref(), Some(format!("val:{i}").as_bytes()));
+    }
+    assert!(!store1.lock().unwrap().is_empty());
+    assert!(!store2.lock().unwrap().is_empty());
+
+    // Automatic 301 MOVED redirect handling
+    assert!(
+        cluster
+            .set(b"redirect-me", b"landed", 60_000, false)
+            .unwrap()
+    );
+
+    // C ABI smart cluster handle roundtrip
+    let seeds_c = CString::new(format!("{addr1},{addr2}")).unwrap();
+    let user_c = CString::new("app").unwrap();
+    let pass_c = CString::new("pw").unwrap();
+    // SAFETY: Valid C strings and local stack output buffers.
+    unsafe {
+        let ch = mtr_cluster_connect(seeds_c.as_ptr(), 10, user_c.as_ptr(), pass_c.as_ptr());
+        assert!(!ch.is_null());
+        mtr_cluster_set_read_replica(ch, 0);
+        assert_eq!(
+            mtr_cluster_set(ch, b"ffi:ck".as_ptr(), 6, b"ok".as_ptr(), 2, 60_000, 0),
+            MTR_OK
+        );
+        let mut found = 0u8;
+        let mut out = MtrBytes {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        assert_eq!(
+            mtr_cluster_get(ch, b"ffi:ck".as_ptr(), 6, &mut found, &mut out),
+            MTR_OK
+        );
+        assert_eq!(found, 1);
+        assert_eq!(std::slice::from_raw_parts(out.ptr, out.len), b"ok");
+        mtr_free_bytes(out);
+        mtr_cluster_close(ch);
+    }
+}

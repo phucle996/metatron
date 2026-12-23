@@ -1,6 +1,10 @@
 use metatron_core::{NamespaceSpec, PermMask, ReplicationMode};
 use serde::{Deserialize, Serialize};
 
+fn default_one_u16() -> u16 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetaCommand {
     RegisterNode {
@@ -22,6 +26,8 @@ pub enum MetaCommand {
         spec: NamespaceSpec,
         replication_mode: ReplicationMode,
         replication_factor: u8,
+        #[serde(default = "default_one_u16")]
+        durable_partitions: u16,
     },
     DropNamespace {
         ns_id: u32,
@@ -39,11 +45,15 @@ pub enum MetaCommand {
     },
     PromoteDurablePrimary {
         ns_id: u32,
+        #[serde(default)]
+        partition_id: u16,
         new_primary: u32,
         min_epoch: u64,
     },
     ReportReplicaLsn {
         ns_id: u32,
+        #[serde(default)]
+        partition_id: u16,
         node_id: u32,
         applied_lsn: u64,
     },

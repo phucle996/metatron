@@ -26,16 +26,31 @@ pub struct ReplicatedUserRecord {
     pub grants: BTreeMap<u32, PermMask>,
 }
 
+pub const MAX_DURABLE_PARTITIONS: u16 = 64;
+
+#[inline]
+pub const fn durable_group_key(ns_id: u32, partition_id: u16) -> u64 {
+    ((ns_id as u64) << 16) | (partition_id as u64)
+}
+
+fn default_one_u16() -> u16 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterNamespaceEntry {
     pub spec: NamespaceSpec,
     pub replication_mode: ReplicationMode,
     pub replication_factor: u8,
+    #[serde(default = "default_one_u16")]
+    pub durable_partitions: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableGroupState {
     pub ns_id: u32,
+    #[serde(default)]
+    pub partition_id: u16,
     pub term_epoch: u64,
     pub primary_node: u32,
     pub replica_nodes: Vec<u32>,
@@ -48,7 +63,7 @@ pub struct ClusterMetadataState {
     pub nodes: BTreeMap<u32, NodeInfo>,
     pub slot_owners: Vec<u32>,
     pub namespaces: BTreeMap<u32, ClusterNamespaceEntry>,
-    pub durable_groups: BTreeMap<u32, DurableGroupState>,
+    pub durable_groups: BTreeMap<u64, DurableGroupState>,
     pub users: BTreeMap<String, ReplicatedUserRecord>,
 }
 
@@ -90,8 +105,22 @@ impl ClusterMetadataState {
             .map(|n| n.client_addr.as_str())
     }
 
-    pub fn durable_group(&self, ns_id: u32) -> Option<&DurableGroupState> {
-        self.durable_groups.get(&ns_id)
+    pub fn durable_group(&self, ns_id: u32, partition_id: u16) -> Option<&DurableGroupState> {
+        self.durable_groups
+            .get(&durable_group_key(ns_id, partition_id))
+    }
+
+    pub fn durable_partition_for_slot(&self, ns_id: u32, slot: u16) -> u16 {
+        let parts = self
+            .namespaces
+            .get(&ns_id)
+            .map_or(1, |e| e.durable_partitions.max(1));
+        if parts <= 1 { 0 } else { slot % parts }
+    }
+
+    pub fn durable_group_for_slot(&self, ns_id: u32, slot: u16) -> Option<&DurableGroupState> {
+        let part = self.durable_partition_for_slot(ns_id, slot);
+        self.durable_group(ns_id, part)
     }
 
     pub fn apply(&mut self, cmd: &MetaCommand) -> Result<()> {
@@ -171,12 +200,14 @@ impl ClusterMetadataState {
                 spec,
                 replication_mode,
                 replication_factor,
+                durable_partitions,
             } => {
                 spec.validate()?;
-                let (eff_mode, eff_rf) = if spec.mode == NamespaceMode::Ephemeral {
-                    (ReplicationMode::None, 1u8)
+                let (eff_mode, eff_rf, eff_parts) = if spec.mode == NamespaceMode::Ephemeral {
+                    (ReplicationMode::None, 1u8, 1u16)
                 } else {
                     let rf = (*replication_factor).max(1);
+                    let parts = (*durable_partitions).clamp(1, MAX_DURABLE_PARTITIONS);
                     let mode = if rf <= 1 {
                         ReplicationMode::None
                     } else if *replication_mode == ReplicationMode::None {
@@ -184,7 +215,7 @@ impl ClusterMetadataState {
                     } else {
                         *replication_mode
                     };
-                    (mode, rf)
+                    (mode, rf, parts)
                 };
 
                 self.namespaces.insert(
@@ -193,30 +224,42 @@ impl ClusterMetadataState {
                         spec: spec.clone(),
                         replication_mode: eff_mode,
                         replication_factor: eff_rf,
+                        durable_partitions: eff_parts,
                     },
                 );
 
-                if spec.mode == NamespaceMode::Durable && eff_rf > 1 && spec.ns_id != SYSTEM_NS_ID {
+                self.durable_groups.retain(|_, g| g.ns_id != spec.ns_id.0);
+                if spec.mode == NamespaceMode::Durable
+                    && (eff_rf > 1 || eff_parts > 1)
+                    && spec.ns_id != SYSTEM_NS_ID
+                {
                     let alive = self.alive_node_ids();
-                    if let Some(&primary) = alive.first() {
-                        let replicas: Vec<u32> = alive
-                            .iter()
-                            .copied()
-                            .filter(|&id| id != primary)
-                            .take((eff_rf as usize).saturating_sub(1))
-                            .collect();
-                        self.durable_groups.entry(spec.ns_id.0).or_insert_with(|| {
-                            DurableGroupState {
-                                ns_id: spec.ns_id.0,
-                                term_epoch: 1,
-                                primary_node: primary,
-                                replica_nodes: replicas,
-                                applied_lsn: BTreeMap::new(),
+                    if !alive.is_empty() {
+                        let desired_replicas = (eff_rf as usize).saturating_sub(1);
+                        for part in 0..eff_parts {
+                            let primary_idx =
+                                ((spec.ns_id.0 as usize).wrapping_add(part as usize)) % alive.len();
+                            let primary = alive[primary_idx];
+                            let mut replicas = Vec::with_capacity(desired_replicas);
+                            for step in 1..alive.len() {
+                                if replicas.len() >= desired_replicas {
+                                    break;
+                                }
+                                replicas.push(alive[(primary_idx + step) % alive.len()]);
                             }
-                        });
+                            self.durable_groups.insert(
+                                durable_group_key(spec.ns_id.0, part),
+                                DurableGroupState {
+                                    ns_id: spec.ns_id.0,
+                                    partition_id: part,
+                                    term_epoch: 1,
+                                    primary_node: primary,
+                                    replica_nodes: replicas,
+                                    applied_lsn: BTreeMap::new(),
+                                },
+                            );
+                        }
                     }
-                } else {
-                    self.durable_groups.remove(&spec.ns_id.0);
                 }
                 self.topology_epoch = self.topology_epoch.saturating_add(1);
                 Ok(())
@@ -228,7 +271,7 @@ impl ClusterMetadataState {
                     ));
                 }
                 self.namespaces.remove(ns_id);
-                self.durable_groups.remove(ns_id);
+                self.durable_groups.retain(|_, g| g.ns_id != *ns_id);
                 for u in self.users.values_mut() {
                     u.grants.remove(ns_id);
                 }
@@ -271,6 +314,7 @@ impl ClusterMetadataState {
             }
             MetaCommand::PromoteDurablePrimary {
                 ns_id,
+                partition_id,
                 new_primary,
                 min_epoch,
             } => {
@@ -280,9 +324,10 @@ impl ClusterMetadataState {
                         "cannot promote dead or unknown node {new_primary}"
                     )));
                 }
-                let Some(group) = self.durable_groups.get_mut(ns_id) else {
+                let key = durable_group_key(*ns_id, *partition_id);
+                let Some(group) = self.durable_groups.get_mut(&key) else {
                     return Err(MetatronError::NotFound(format!(
-                        "no durable replication group for ns {ns_id}"
+                        "no durable replication group for ns {ns_id} partition {partition_id}"
                     )));
                 };
                 let old_primary = group.primary_node;
@@ -301,10 +346,12 @@ impl ClusterMetadataState {
             }
             MetaCommand::ReportReplicaLsn {
                 ns_id,
+                partition_id,
                 node_id,
                 applied_lsn,
             } => {
-                if let Some(group) = self.durable_groups.get_mut(ns_id) {
+                let key = durable_group_key(*ns_id, *partition_id);
+                if let Some(group) = self.durable_groups.get_mut(&key) {
                     let cur = group.applied_lsn.entry(*node_id).or_insert(0);
                     if *applied_lsn > *cur {
                         *cur = *applied_lsn;
@@ -407,40 +454,56 @@ impl ClusterMetadataState {
 
     fn reconcile_durable_replicas(&mut self) {
         let alive = self.alive_node_ids();
-        for (ns_id, entry) in &self.namespaces {
+        if alive.is_empty() {
+            return;
+        }
+        for (&ns_id, entry) in &self.namespaces {
+            let eff_parts = entry.durable_partitions.max(1);
             if entry.spec.mode != NamespaceMode::Durable
-                || entry.replication_factor <= 1
-                || *ns_id == SYSTEM_NS_ID.0
+                || (entry.replication_factor <= 1 && eff_parts <= 1)
+                || ns_id == SYSTEM_NS_ID.0
             {
                 continue;
             }
             let desired_replicas = (entry.replication_factor as usize).saturating_sub(1);
-            if let Some(group) = self.durable_groups.get_mut(ns_id) {
-                for &cand in &alive {
-                    if group.replica_nodes.len() >= desired_replicas {
-                        break;
+            for part in 0..eff_parts {
+                let key = durable_group_key(ns_id, part);
+                if let Some(group) = self.durable_groups.get_mut(&key) {
+                    let prim_pos = alive
+                        .iter()
+                        .position(|&id| id == group.primary_node)
+                        .unwrap_or(0);
+                    for step in 1..alive.len() {
+                        if group.replica_nodes.len() >= desired_replicas {
+                            break;
+                        }
+                        let cand = alive[(prim_pos + step) % alive.len()];
+                        if cand != group.primary_node && !group.replica_nodes.contains(&cand) {
+                            group.replica_nodes.push(cand);
+                        }
                     }
-                    if cand != group.primary_node && !group.replica_nodes.contains(&cand) {
-                        group.replica_nodes.push(cand);
+                } else {
+                    let primary_idx = ((ns_id as usize).wrapping_add(part as usize)) % alive.len();
+                    let primary = alive[primary_idx];
+                    let mut replicas = Vec::with_capacity(desired_replicas);
+                    for step in 1..alive.len() {
+                        if replicas.len() >= desired_replicas {
+                            break;
+                        }
+                        replicas.push(alive[(primary_idx + step) % alive.len()]);
                     }
+                    self.durable_groups.insert(
+                        key,
+                        DurableGroupState {
+                            ns_id,
+                            partition_id: part,
+                            term_epoch: 1,
+                            primary_node: primary,
+                            replica_nodes: replicas,
+                            applied_lsn: BTreeMap::new(),
+                        },
+                    );
                 }
-            } else if let Some(&primary) = alive.first() {
-                let replicas: Vec<u32> = alive
-                    .iter()
-                    .copied()
-                    .filter(|&id| id != primary)
-                    .take(desired_replicas)
-                    .collect();
-                self.durable_groups.insert(
-                    *ns_id,
-                    DurableGroupState {
-                        ns_id: *ns_id,
-                        term_epoch: 1,
-                        primary_node: primary,
-                        replica_nodes: replicas,
-                        applied_lsn: BTreeMap::new(),
-                    },
-                );
             }
         }
     }

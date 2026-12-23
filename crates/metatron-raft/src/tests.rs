@@ -138,6 +138,7 @@ fn three_node_election_centralized_rbac_and_failover() {
         },
         replication_mode: ReplicationMode::SemiSync,
         replication_factor: 3,
+        durable_partitions: 4,
     });
 
     c.propose(MetaCommand::CreateNamespace {
@@ -150,6 +151,7 @@ fn three_node_election_centralized_rbac_and_failover() {
         },
         replication_mode: ReplicationMode::SemiSync,
         replication_factor: 3,
+        durable_partitions: 3,
     });
 
     c.propose(MetaCommand::UpsertUserGrant {
@@ -166,23 +168,29 @@ fn three_node_election_centralized_rbac_and_failover() {
         assert!(st.slot_owners.iter().all(|&o| matches!(o, 1..=3)));
         assert_eq!(st.namespaces[&1].replication_mode, ReplicationMode::None);
         assert_eq!(st.namespaces[&1].replication_factor, 1);
-        assert!(!st.durable_groups.contains_key(&1));
+        assert_eq!(st.namespaces[&1].durable_partitions, 1);
+        assert!(st.durable_group(1, 0).is_none());
         assert_eq!(
             st.namespaces[&2].replication_mode,
             ReplicationMode::SemiSync
         );
         assert_eq!(st.namespaces[&2].replication_factor, 3);
-        assert!(st.durable_groups.contains_key(&2));
+        assert_eq!(st.namespaces[&2].durable_partitions, 3);
+        let primaries: Vec<u32> = (0..3)
+            .map(|p| st.durable_group(2, p).unwrap().primary_node)
+            .collect();
+        assert_eq!(primaries.iter().copied().collect::<BTreeSet<_>>().len(), 3);
         assert_eq!(
             st.users["app"].grants[&1],
             PermMask::READ.union(PermMask::WRITE)
         );
     }
 
-    let primary_ns2 = c.states[&1].durable_groups[&2].primary_node;
-    let replica_high = c.states[&1].durable_groups[&2].replica_nodes[0];
+    let primary_ns2 = c.states[&1].durable_group(2, 0).unwrap().primary_node;
+    let replica_high = c.states[&1].durable_group(2, 0).unwrap().replica_nodes[0];
     c.propose(MetaCommand::ReportReplicaLsn {
         ns_id: 2,
+        partition_id: 0,
         node_id: replica_high,
         applied_lsn: 500,
     });
@@ -197,7 +205,7 @@ fn three_node_election_centralized_rbac_and_failover() {
         now_ms: 5_000,
     });
 
-    let promoted = &c.states[&l2].durable_groups[&2];
+    let promoted = c.states[&l2].durable_group(2, 0).unwrap();
     assert_eq!(promoted.primary_node, replica_high);
     assert_eq!(promoted.term_epoch, 2);
     assert!(c.states[&l2].slot_owners.iter().all(|&o| o != primary_ns2));

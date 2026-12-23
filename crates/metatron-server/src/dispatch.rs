@@ -50,7 +50,7 @@ pub struct ServerState {
     pub config: MetatronConfig,
     pub hw: HardwareProfile,
     pub sealer: SecretSealer,
-    pub cluster: OnceLock<Arc<ClusterCoordinator>>,
+    pub cluster: Arc<OnceLock<Arc<ClusterCoordinator>>>,
     pub shutdown_flag: Arc<AtomicBool>,
     pub boot_ms: u64,
     pub slowlog_threshold_us: u64,
@@ -249,6 +249,7 @@ fn dispatch_inner(
                             spec: req.spec.clone(),
                             replication_mode: req.replication_mode,
                             replication_factor: req.replication_factor,
+                            durable_partitions: req.durable_partitions,
                         },
                     )
                     .map_err(|e| (e, 0, Vec::new()))?;
@@ -591,12 +592,12 @@ fn dispatch_inner(
         }
         MtrOp::Set => {
             let req = SetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::Set {
                         ns_id: req_ns,
                         key: req.key,
@@ -605,13 +606,13 @@ fn dispatch_inner(
                         pinned: req.pinned,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(ok) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -695,28 +696,29 @@ fn dispatch_inner(
         }
         MtrOp::MSet => {
             let req = MSetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            for item in &req.items {
-                check_key_route(state, req_ns, &item.key, true, hdr.flags)
-                    .map_err(|e| (e, 0, item.key.clone()))?;
-            }
-            let mut per_core: Vec<Vec<SetReq>> = (0..n_shards).map(|_| Vec::new()).collect();
+            let mut per_core: Vec<(u16, Vec<SetReq>)> =
+                (0..n_shards).map(|_| (0u16, Vec::new())).collect();
             for item in req.items {
+                let part = check_key_route(state, req_ns, &item.key, true, hdr.flags)
+                    .map_err(|e| (e, 0, item.key.clone()))?;
                 let owner = route_key_core(req_ns, &item.key, n_shards);
-                per_core[owner].push(item);
+                per_core[owner].0 = part;
+                per_core[owner].1.push(item);
             }
 
             let mut pending = Vec::new();
-            for (core_id, items) in per_core.into_iter().enumerate() {
+            for (core_id, (part, items)) in per_core.into_iter().enumerate() {
                 if items.is_empty() {
                     continue;
                 }
                 let rx = state.shards[core_id]
-                    .submit(
+                    .submit_part(
                         ShardCommand::MSetBatch {
                             ns_id: req_ns,
                             items,
                         },
                         probe_kind,
+                        part,
                     )
                     .map_err(|e| (e, core_id, Vec::new()))?;
                 pending.push((core_id, rx));
@@ -733,8 +735,6 @@ fn dispatch_inner(
                     )
                 })?;
                 let _ = sr.result.map_err(|e| (e, core_id, Vec::new()))?;
-                replicate_if_durable(state, req_ns, core_id)
-                    .map_err(|e| (e, core_id, Vec::new()))?;
                 merge_analyze(&mut merged, sr.analyze, touched > 1);
             }
 
@@ -753,24 +753,24 @@ fn dispatch_inner(
         }
         MtrOp::Del => {
             let req = KeyReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::Del {
                         ns_id: req_ns,
                         key: req.key,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(ok) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -786,12 +786,12 @@ fn dispatch_inner(
         }
         MtrOp::Cas => {
             let req = CasReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::Cas {
                         ns_id: req_ns,
                         key: req.key,
@@ -800,6 +800,7 @@ fn dispatch_inner(
                         ttl_ms: req.ttl_ms,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(swapped) =
@@ -807,7 +808,6 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = CasResp {
                 swapped,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -823,12 +823,12 @@ fn dispatch_inner(
         }
         MtrOp::Incr => {
             let req = IncrReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::Incr {
                         ns_id: req_ns,
                         key: req.key,
@@ -836,13 +836,13 @@ fn dispatch_inner(
                         ttl_ms: req.ttl_ms,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Incr(value) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = IncrResp {
                 value,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -892,25 +892,25 @@ fn dispatch_inner(
         }
         MtrOp::Touch => {
             let req = TouchReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::Touch {
                         ns_id: req_ns,
                         key: req.key,
                         ttl_ms: req.ttl_ms,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(ok) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -926,12 +926,12 @@ fn dispatch_inner(
         }
         MtrOp::RateLimit => {
             let req = RateLimitReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::RateLimit {
                         ns_id: req_ns,
                         key: req.key,
@@ -940,6 +940,7 @@ fn dispatch_inner(
                         cost: u64::from(req.cost),
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::RateLimit(out) =
@@ -947,7 +948,6 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = RateLimitResp {
                 allowed: out.allowed,
                 remaining: out.remaining.min(u64::from(u32::MAX)) as u32,
@@ -965,12 +965,12 @@ fn dispatch_inner(
         }
         MtrOp::LeaseAcquire => {
             let req = LeaseAcquireReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::LeaseAcquire {
                         ns_id: req_ns,
                         key: req.key,
@@ -978,13 +978,13 @@ fn dispatch_inner(
                         ttl_ms: req.ttl_ms,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Lease(out) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = LeaseResp {
                 acquired: out.acquired,
                 fencing_token: out.fencing_token,
@@ -1001,12 +1001,12 @@ fn dispatch_inner(
         }
         MtrOp::LeaseRenew => {
             let req = LeaseRenewReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::LeaseRenew {
                         ns_id: req_ns,
                         key: req.key,
@@ -1015,13 +1015,13 @@ fn dispatch_inner(
                         ttl_ms: req.ttl_ms,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Lease(out) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = LeaseResp {
                 acquired: out.acquired,
                 fencing_token: out.fencing_token,
@@ -1038,12 +1038,12 @@ fn dispatch_inner(
         }
         MtrOp::LeaseRelease => {
             let req = LeaseReleaseReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::LeaseRelease {
                         ns_id: req_ns,
                         key: req.key,
@@ -1051,13 +1051,13 @@ fn dispatch_inner(
                         fencing_token: req.fencing_token,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(ok) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1106,12 +1106,12 @@ fn dispatch_inner(
         }
         MtrOp::HSet => {
             let req = HSetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::HSet {
                         ns_id: req_ns,
                         key: req.key,
@@ -1120,13 +1120,13 @@ fn dispatch_inner(
                         ttl_ms: req.ttl_ms,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(ok) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1142,25 +1142,25 @@ fn dispatch_inner(
         }
         MtrOp::HDel => {
             let req = HDelReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::HDel {
                         ns_id: req_ns,
                         key: req.key,
                         field: req.field,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(ok) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1176,12 +1176,12 @@ fn dispatch_inner(
         }
         MtrOp::ZAdd => {
             let req = ZAddReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::ZAdd {
                         ns_id: req_ns,
                         key: req.key,
@@ -1190,13 +1190,13 @@ fn dispatch_inner(
                         ttl_ms: req.ttl_ms,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(ok) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1247,25 +1247,25 @@ fn dispatch_inner(
         }
         MtrOp::ZRem => {
             let req = ZRemReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::ZRem {
                         ns_id: req_ns,
                         key: req.key,
                         member: req.member,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(ok) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1281,12 +1281,12 @@ fn dispatch_inner(
         }
         MtrOp::BitSet => {
             let req = BitSetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::BitSet {
                         ns_id: req_ns,
                         key: req.key,
@@ -1296,13 +1296,13 @@ fn dispatch_inner(
                         pinned: req.pinned,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(prev) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok: prev,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1421,12 +1421,12 @@ fn dispatch_inner(
         }
         MtrOp::BitMask => {
             let req = BitMaskReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+            let part = check_key_route(state, req_ns, &req.key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::BitMask {
                         ns_id: req_ns,
                         key: req.key,
@@ -1437,13 +1437,13 @@ fn dispatch_inner(
                         pinned: req.pinned,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::BitMask(out) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BitMaskResp {
                 previous: out.previous,
                 current: out.current,
@@ -1461,7 +1461,7 @@ fn dispatch_inner(
         }
         MtrOp::BitOp => {
             let req = BitOpReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_key_route(state, req_ns, &req.dst_key, true, hdr.flags)
+            let dst_part = check_key_route(state, req_ns, &req.dst_key, true, hdr.flags)
                 .map_err(|e| (e, 0, req.dst_key.clone()))?;
             let dst_owner = route_key_core(req_ns, &req.dst_key, n_shards);
             let preview = req.dst_key.clone();
@@ -1528,7 +1528,7 @@ fn dispatch_inner(
             let result_bytes =
                 eval_bitop(req.op, &refs).map_err(|e| (e, dst_owner, preview.clone()))?;
             let sr = state.shards[dst_owner]
-                .call(
+                .call_part(
                     ShardCommand::BitStoreRaw {
                         ns_id: req_ns,
                         key: req.dst_key,
@@ -1537,6 +1537,7 @@ fn dispatch_inner(
                         pinned: req.pinned,
                     },
                     probe_kind,
+                    dst_part,
                 )
                 .map_err(|e| (e, dst_owner, preview.clone()))?;
             let ShardResponse::BitStore { byte_len, popcount } =
@@ -1544,8 +1545,6 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), dst_owner, preview));
             };
-            replicate_if_durable(state, req_ns, dst_owner)
-                .map_err(|e| (e, dst_owner, preview.clone()))?;
             merge_analyze(&mut merged, sr.analyze, cross_core);
 
             let payload = BitOpResp {
@@ -1564,12 +1563,12 @@ fn dispatch_inner(
         }
         MtrOp::QEnqueue => {
             let req = QEnqueueReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
+            let part = check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
                 .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::QEnqueue {
                         ns_id: req_ns,
                         queue: req.queue,
@@ -1580,6 +1579,7 @@ fn dispatch_inner(
                         payload: req.payload,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::QEnqueue(out) =
@@ -1587,7 +1587,6 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let mut flags = resp_flags_base;
             if out.dedup_cache_hit {
                 flags |= FLAG_DEDUP_CACHE_HIT;
@@ -1609,18 +1608,19 @@ fn dispatch_inner(
         }
         MtrOp::QLeaseJob => {
             let req = QLeaseJobReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
+            let part = check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
                 .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::QLeaseJob {
                         ns_id: req_ns,
                         queue: req.queue,
                         visibility_ms: req.visibility_ms,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::QLeaseJob(job_opt) =
@@ -1628,7 +1628,6 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let resp = match job_opt {
                 Some(job) => QLeaseJobResp {
                     job_id: Some(job.job_id),
@@ -1657,12 +1656,12 @@ fn dispatch_inner(
         }
         MtrOp::QAck => {
             let req = QAckReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
+            let part = check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
                 .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::QAck {
                         ns_id: req_ns,
                         queue: req.queue,
@@ -1672,13 +1671,13 @@ fn dispatch_inner(
                         result_ttl_ms: req.result_ttl_ms,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::QAck(out) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let mut flags = resp_flags_base;
             if out.cache_skipped_pressure {
                 flags |= FLAG_CACHE_SKIPPED_PRESSURE;
@@ -1699,12 +1698,12 @@ fn dispatch_inner(
         }
         MtrOp::QNack => {
             let req = QNackReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
+            let part = check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
                 .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::QNack {
                         ns_id: req_ns,
                         queue: req.queue,
@@ -1713,13 +1712,13 @@ fn dispatch_inner(
                         delay_ms: req.requeue_delay_ms,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::Bool(ok) = sr.result.map_err(|e| (e, owner, preview.clone()))?
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1774,18 +1773,19 @@ fn dispatch_inner(
         }
         MtrOp::QDlqRequeue => {
             let req = QDlqRequeueReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
+            let part = check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
                 .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
-                .call(
+                .call_part(
                     ShardCommand::QDlqRequeue {
                         ns_id: req_ns,
                         queue: req.queue,
                         count: 1,
                     },
                     probe_kind,
+                    part,
                 )
                 .map_err(|e| (e, owner, preview.clone()))?;
             let ShardResponse::QDlqRequeue(n) =
@@ -1793,7 +1793,6 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
-            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok: n > 0,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1892,6 +1891,7 @@ fn dispatch_inner(
                         client_addr: state.config.listen_addr.clone(),
                         alive: true,
                     }],
+                    durable_routes: Vec::new(),
                 }
             };
             let payload = resp.encode().map_err(|e| (e, 0, Vec::new()))?;
@@ -1983,6 +1983,7 @@ fn dispatch_inner(
                     state,
                     MetaCommand::PromoteDurablePrimary {
                         ns_id: req.ns_id.0,
+                        partition_id: req.partition_id,
                         new_primary: req.new_primary,
                         min_epoch: req.min_epoch,
                     },
@@ -2288,12 +2289,12 @@ fn check_key_route(
     key: &[u8],
     is_write: bool,
     flags: u32,
-) -> Result<()> {
+) -> Result<u16> {
     if let Some(cluster) = state.cluster.get() {
         let slot = route_key_slot(ns_id, key);
-        cluster.check_data_routing(ns_id, slot, is_write, (flags & FLAG_READ_REPLICA) != 0)?;
+        return cluster.check_data_routing(ns_id, slot, is_write, (flags & FLAG_READ_REPLICA) != 0);
     }
-    Ok(())
+    Ok(0)
 }
 
 fn check_queue_route(
@@ -2302,19 +2303,12 @@ fn check_queue_route(
     queue: &str,
     is_write: bool,
     flags: u32,
-) -> Result<()> {
+) -> Result<u16> {
     if let Some(cluster) = state.cluster.get() {
         let slot = route_queue_slot(ns_id, queue.as_bytes());
-        cluster.check_data_routing(ns_id, slot, is_write, (flags & FLAG_READ_REPLICA) != 0)?;
+        return cluster.check_data_routing(ns_id, slot, is_write, (flags & FLAG_READ_REPLICA) != 0);
     }
-    Ok(())
-}
-
-fn replicate_if_durable(state: &ServerState, ns_id: NsId, owner_core: usize) -> Result<()> {
-    if let Some(cluster) = state.cluster.get() {
-        cluster.replicate_durable_write(state, ns_id, owner_core)?;
-    }
-    Ok(())
+    Ok(0)
 }
 
 fn ensure_system_ns(auth: &AuthSession) -> Result<()> {

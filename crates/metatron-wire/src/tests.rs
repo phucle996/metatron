@@ -11,13 +11,13 @@ use crate::{
     BitOpReq, BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ChunkStatus,
     ChunkStreamState, ClusterDurableGroupStatus, ClusterJoinReq, ClusterLeaveReq,
     ClusterNodeEndpoint, ClusterNodeStatus, ClusterPromoteReq, ClusterSlotsResp, ClusterStatusResp,
-    CtlFrame, CtlOp, ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq,
-    LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MCTL_HEADER_LEN, MGetReq, MGetResp,
-    MSetReq, MtrFrame, MtrHeader, NsCreateReq, NsDropReq, NsListResp, NsStatsResp, QAckReq,
-    QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq, QEnqueueResp,
-    QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq, RateLimitResp,
-    ReplGroupStatus, ReplStatusResp, RestoreRunReq, SetReq, TouchReq, TtlResp, UserGrantReq,
-    UserRevokeReq, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
+    CtlFrame, CtlOp, DurablePartitionRoute, ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, IncrResp,
+    KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MCTL_HEADER_LEN, MGetReq,
+    MGetResp, MSetReq, MtrFrame, MtrHeader, NsCreateReq, NsDropReq, NsListResp, NsStatsResp,
+    QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq,
+    QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq,
+    RateLimitResp, ReplGroupStatus, ReplStatusResp, RestoreRunReq, SetReq, TouchReq, TtlResp,
+    UserGrantReq, UserRevokeReq, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
     encode_ctl_frame, encode_frame, read_ctl_frame, read_ctl_frame_bytes, read_frame,
     read_frame_bytes, write_ctl_frame, write_frame,
 };
@@ -216,6 +216,7 @@ fn payload_roundtrip() {
         spec: spec.clone(),
         replication_mode: ReplicationMode::SemiSync,
         replication_factor: 2,
+        durable_partitions: 3,
     });
     assert_roundtrip(&ClusterStatusResp {
         cluster_enabled: true,
@@ -233,6 +234,7 @@ fn payload_roundtrip() {
         }],
         durable_groups: vec![ClusterDurableGroupStatus {
             ns_id: NsId(3),
+            partition_id: 1,
             term_epoch: 2,
             primary_node: 1,
             replica_nodes: vec![2],
@@ -248,6 +250,13 @@ fn payload_roundtrip() {
             client_addr: "127.0.0.1:7420".into(),
             alive: true,
         }],
+        durable_routes: vec![DurablePartitionRoute {
+            ns_id: NsId(3),
+            partition_id: 0,
+            total_partitions: 3,
+            primary_node: 1,
+            replica_nodes: vec![2],
+        }],
     });
     assert_roundtrip(&ClusterJoinReq {
         node_id: 4,
@@ -258,6 +267,7 @@ fn payload_roundtrip() {
     assert_roundtrip(&ClusterLeaveReq { node_id: 4 });
     assert_roundtrip(&ClusterPromoteReq {
         ns_id: NsId(3),
+        partition_id: 1,
         new_primary: 2,
         min_epoch: 5,
     });
@@ -265,6 +275,7 @@ fn payload_roundtrip() {
         node_id: 1,
         groups: vec![ReplGroupStatus {
             ns_id: NsId(3),
+            partition_id: 1,
             term_epoch: 2,
             role: "Primary".into(),
             primary_node: 1,

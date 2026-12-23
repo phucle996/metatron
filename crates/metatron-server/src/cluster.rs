@@ -12,12 +12,12 @@ use metatron_backup::{BackupChunkConfig, DEFAULT_ZSTD_LEVEL};
 use metatron_config::MetatronConfig;
 use metatron_core::{
     MetatronError, NamespaceMode, NsId, ReplRole, ReplicationMode, Result, epoch_millis,
-    route_key_core, route_queue_core,
+    route_key_core, route_key_slot, route_queue_core, route_queue_slot,
 };
 use metatron_engine::SnapshotItem;
 use metatron_raft::{
     ClusterMetadataState, MetaCommand, PersistedRaftState, RaftAction, RaftConfig, RaftMsg,
-    RaftNode, RaftRole, load_raft_state, save_raft_state,
+    RaftNode, RaftRole, durable_group_key, load_raft_state, save_raft_state,
 };
 use metatron_repl::{
     PrimaryShardRepl, ReplAckMsg, ReplFenceMsg, ReplSnapshotChunkMsg, decode_snapshot_chunk,
@@ -25,7 +25,7 @@ use metatron_repl::{
 use metatron_wal::{WalOp, WalRecord};
 use metatron_wire::{
     ClusterDurableGroupStatus, ClusterNodeEndpoint, ClusterNodeStatus, ClusterSlotsResp,
-    ClusterStatusResp, ReplGroupStatus, ReplStatusResp,
+    ClusterStatusResp, DurablePartitionRoute, ReplGroupStatus, ReplStatusResp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,12 +55,16 @@ enum PeerWireMsg {
     },
     ReplAppend {
         ns_id: u32,
+        #[serde(default)]
+        partition_id: u16,
         term_epoch: u64,
         shard_id: u16,
         entries: Vec<WireWalEntry>,
     },
     ReplSnapshot {
         ns_id: u32,
+        #[serde(default)]
+        partition_id: u16,
         term_epoch: u64,
         shard_id: u16,
         snapshot_lsn: u64,
@@ -72,6 +76,8 @@ enum PeerWireMsg {
     },
     ReplAck {
         ns_id: u32,
+        #[serde(default)]
+        partition_id: u16,
         replica_node_id: u32,
         term_epoch: u64,
         shard_id: u16,
@@ -79,6 +85,8 @@ enum PeerWireMsg {
     },
     ReplFence {
         ns_id: u32,
+        #[serde(default)]
+        partition_id: u16,
         new_epoch: u64,
         new_primary_node_id: u32,
     },
@@ -96,10 +104,10 @@ struct ClusterInner {
     meta: ClusterMetadataState,
     peer_addrs: BTreeMap<u32, String>,
     last_peer_seen_ms: BTreeMap<u32, u64>,
-    primary_repl: BTreeMap<u32, PrimaryShardRepl>,
-    primary_next_lsn: BTreeMap<u32, u64>,
-    replica_repl: BTreeMap<u32, ReplicaGroupState>,
-    fenced_epochs: BTreeMap<u32, u64>,
+    primary_repl: BTreeMap<u64, PrimaryShardRepl>,
+    primary_next_lsn: BTreeMap<u64, u64>,
+    replica_repl: BTreeMap<u64, ReplicaGroupState>,
+    fenced_epochs: BTreeMap<u64, u64>,
     pending_proposals: BTreeMap<u64, SyncSender<Result<()>>>,
 }
 
@@ -289,7 +297,6 @@ impl ClusterCoordinator {
 
         let mut joins = Vec::new();
 
-        // 1. Peer TCP accept thread
         let accept_coord = Arc::clone(self);
         let accept_state = Arc::clone(&state);
         let accept_stop = Arc::clone(&stop_flag);
@@ -322,7 +329,6 @@ impl ClusterCoordinator {
                 })?,
         );
 
-        // 2. Raft tick + node announce + liveness check thread
         let tick_coord = Arc::clone(self);
         let tick_state = Arc::clone(&state);
         let tick_stop = Arc::clone(&stop_flag);
@@ -397,16 +403,18 @@ impl ClusterCoordinator {
         slot: u16,
         is_write: bool,
         allow_read_replica: bool,
-    ) -> Result<()> {
+    ) -> Result<u16> {
         let g = self
             .inner
             .lock()
             .map_err(|_| MetatronError::Internal("cluster lock poisoned".into()))?;
 
-        if let Some(group) = g.meta.durable_groups.get(&ns_id.0) {
+        let part = g.meta.durable_partition_for_slot(ns_id.0, slot);
+        let gkey = durable_group_key(ns_id.0, part);
+        if let Some(group) = g.meta.durable_groups.get(&gkey) {
             let fenced = g
                 .fenced_epochs
-                .get(&ns_id.0)
+                .get(&gkey)
                 .is_some_and(|&ep| ep >= group.term_epoch && group.primary_node != self.node_id);
             if fenced {
                 let target = g
@@ -418,7 +426,7 @@ impl ClusterCoordinator {
                     leader_hint: target,
                 });
             }
-            if let Some(prim) = g.primary_repl.get(&ns_id.0)
+            if let Some(prim) = g.primary_repl.get(&gkey)
                 && prim.role() == ReplRole::Fenced
             {
                 let target = g
@@ -431,10 +439,10 @@ impl ClusterCoordinator {
                 });
             }
             if group.primary_node == self.node_id {
-                return Ok(());
+                return Ok(part);
             }
             if !is_write && allow_read_replica && group.replica_nodes.contains(&self.node_id) {
-                return Ok(());
+                return Ok(part);
             }
             let target = g
                 .meta
@@ -462,132 +470,134 @@ impl ClusterCoordinator {
             });
         }
 
-        Ok(())
+        Ok(0)
     }
 
-    pub fn replicate_durable_write(
+    pub fn dispatch_captured_wal_batch(
         &self,
-        state: &ServerState,
-        ns_id: NsId,
         shard_id: usize,
-    ) -> Result<()> {
-        let (is_replicated_primary, mode, replicas, term_epoch) = {
-            let g = self
-                .inner
-                .lock()
-                .map_err(|_| MetatronError::Internal("cluster lock poisoned".into()))?;
-            let Some(group) = g.meta.durable_groups.get(&ns_id.0) else {
-                return Ok(());
-            };
-            if group.primary_node != self.node_id {
-                return Ok(());
-            }
-            let mode = g
-                .meta
-                .namespaces
-                .get(&ns_id.0)
-                .map_or(ReplicationMode::Async, |e| e.replication_mode);
-            let replicas: Vec<(u32, String)> = group
-                .replica_nodes
-                .iter()
-                .filter_map(|&rid| {
-                    let info = g.meta.nodes.get(&rid)?;
-                    if !info.alive {
-                        return None;
-                    }
-                    Some((rid, info.peer_addr.clone()))
-                })
-                .collect();
-            (true, mode, replicas, group.term_epoch)
-        };
-
-        if !is_replicated_primary {
-            return Ok(());
+        captured: Vec<(u16, WalRecord)>,
+    ) -> Vec<(u64, u64)> {
+        if captured.is_empty() {
+            return Vec::new();
+        }
+        let mut by_group: BTreeMap<(u32, u16), Vec<WalRecord>> = BTreeMap::new();
+        for (part, rec) in captured {
+            by_group.entry((rec.ns_id.0, part)).or_default().push(rec);
         }
 
-        let sr = state.shards[shard_id].call(ShardCommand::DrainCapturedWal, ProbeKind::None)?;
-        let ShardResponse::CapturedWal(records) = sr.result? else {
-            return Ok(());
-        };
-        if records.is_empty() {
-            return Ok(());
-        }
+        let mut outbound: Vec<(String, PeerWireMsg)> = Vec::new();
+        let mut semisync_targets: Vec<(u64, u64)> = Vec::new();
 
-        let mut entries = Vec::new();
-        let mut target_lsn = 0u64;
         {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| MetatronError::Internal("cluster lock poisoned".into()))?;
+            let Ok(mut g) = self.inner.lock() else {
+                return Vec::new();
+            };
             let inner = &mut *g;
-            let next_lsn = inner.primary_next_lsn.entry(ns_id.0).or_insert(0);
-            let prim = inner
-                .primary_repl
-                .entry(ns_id.0)
-                .or_insert_with(|| PrimaryShardRepl::new(0, term_epoch, self.backlog_max_bytes));
-            for mut rec in records {
-                if rec.ns_id != ns_id {
+
+            for ((ns_id, part), records) in by_group {
+                let gkey = durable_group_key(ns_id, part);
+                let Some(dg) = inner.meta.durable_groups.get(&gkey) else {
+                    continue;
+                };
+                if dg.primary_node != self.node_id {
                     continue;
                 }
-                *next_lsn = next_lsn.saturating_add(1);
-                rec.lsn = *next_lsn;
-                target_lsn = rec.lsn;
-                entries.push(WireWalEntry {
-                    lsn: rec.lsn,
-                    ns_id: rec.ns_id.0,
-                    op: rec.op as u8,
-                    payload: rec.payload.clone(),
+                let term_epoch = dg.term_epoch;
+                let mode = inner
+                    .meta
+                    .namespaces
+                    .get(&ns_id)
+                    .map_or(ReplicationMode::Async, |e| e.replication_mode);
+                let replicas: Vec<String> = dg
+                    .replica_nodes
+                    .iter()
+                    .filter_map(|&rid| {
+                        let info = inner.meta.nodes.get(&rid)?;
+                        if info.alive {
+                            Some(info.peer_addr.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                let next_lsn = inner.primary_next_lsn.entry(gkey).or_insert(0);
+                let prim = inner.primary_repl.entry(gkey).or_insert_with(|| {
+                    PrimaryShardRepl::new(0, term_epoch, self.backlog_max_bytes)
                 });
-                prim.record_wal(rec)?;
-            }
-        }
-
-        if entries.is_empty() || replicas.is_empty() {
-            return Ok(());
-        }
-
-        let msg = PeerWireMsg::ReplAppend {
-            ns_id: ns_id.0,
-            term_epoch,
-            shard_id: shard_id as u16,
-            entries,
-        };
-        for (_, addr) in &replicas {
-            self.pool.send(addr, &msg);
-        }
-
-        if mode == ReplicationMode::SemiSync && target_lsn > 0 {
-            let deadline = Instant::now() + Duration::from_millis(self.semisync_timeout_ms);
-            let (lock, cv) = &self.semisync_notify;
-            let mut seq = lock
-                .lock()
-                .map_err(|_| MetatronError::Internal("semisync lock poisoned".into()))?;
-            loop {
-                let satisfied = {
-                    let g = self
-                        .inner
-                        .lock()
-                        .map_err(|_| MetatronError::Internal("cluster lock poisoned".into()))?;
-                    g.primary_repl
-                        .get(&ns_id.0)
-                        .is_some_and(|p| p.is_semisync_satisfied(target_lsn, 1))
+                let mut entries = Vec::with_capacity(records.len());
+                let mut max_lsn = 0u64;
+                for mut rec in records {
+                    *next_lsn = next_lsn.saturating_add(1);
+                    rec.lsn = *next_lsn;
+                    max_lsn = rec.lsn;
+                    entries.push(WireWalEntry {
+                        lsn: rec.lsn,
+                        ns_id: rec.ns_id.0,
+                        op: rec.op as u8,
+                        payload: rec.payload.clone(),
+                    });
+                    if prim.record_wal(rec).is_err() {
+                        entries.clear();
+                        break;
+                    }
+                }
+                if entries.is_empty() || replicas.is_empty() {
+                    continue;
+                }
+                let msg = PeerWireMsg::ReplAppend {
+                    ns_id,
+                    partition_id: part,
+                    term_epoch,
+                    shard_id: shard_id as u16,
+                    entries,
                 };
-                if satisfied {
-                    break;
+                for addr in replicas {
+                    outbound.push((addr, msg.clone()));
                 }
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
+                if mode == ReplicationMode::SemiSync && max_lsn > 0 {
+                    semisync_targets.push((gkey, max_lsn));
                 }
-                let (next_seq, _) = cv
-                    .wait_timeout(seq, rem.min(Duration::from_millis(25)))
-                    .map_err(|_| MetatronError::Internal("semisync condvar poisoned".into()))?;
-                seq = next_seq;
             }
         }
 
-        Ok(())
+        for (addr, msg) in outbound {
+            self.pool.send(&addr, &msg);
+        }
+
+        semisync_targets
+    }
+
+    pub fn wait_semisync_batch(&self, targets: &[(u64, u64)]) {
+        if targets.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(self.semisync_timeout_ms);
+        let (lock, cv) = &self.semisync_notify;
+        let Ok(mut seq) = lock.lock() else {
+            return;
+        };
+        loop {
+            let all_ok = self.inner.lock().ok().is_some_and(|g| {
+                targets.iter().all(|&(gkey, lsn)| {
+                    g.primary_repl
+                        .get(&gkey)
+                        .is_some_and(|p| p.is_semisync_satisfied(lsn, 1))
+                })
+            });
+            if all_ok {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let Ok((next_seq, _)) = cv.wait_timeout(seq, rem.min(Duration::from_millis(25))) else {
+                break;
+            };
+            seq = next_seq;
+        }
     }
 
     pub fn cluster_status(&self) -> Result<ClusterStatusResp> {
@@ -629,6 +639,7 @@ impl ClusterCoordinator {
                     });
                 ClusterDurableGroupStatus {
                     ns_id: NsId(dg.ns_id),
+                    partition_id: dg.partition_id,
                     term_epoch: dg.term_epoch,
                     primary_node: dg.primary_node,
                     replica_nodes: dg.replica_nodes.clone(),
@@ -665,10 +676,30 @@ impl ClusterCoordinator {
                 alive: n.alive,
             })
             .collect();
+        let durable_routes = g
+            .meta
+            .durable_groups
+            .values()
+            .map(|dg| {
+                let total_partitions = g
+                    .meta
+                    .namespaces
+                    .get(&dg.ns_id)
+                    .map_or(1, |e| e.durable_partitions.max(1));
+                DurablePartitionRoute {
+                    ns_id: NsId(dg.ns_id),
+                    partition_id: dg.partition_id,
+                    total_partitions,
+                    primary_node: dg.primary_node,
+                    replica_nodes: dg.replica_nodes.clone(),
+                }
+            })
+            .collect();
         Ok(ClusterSlotsResp {
             topology_epoch: g.meta.topology_epoch,
             slot_owners: g.meta.slot_owners.clone(),
             nodes,
+            durable_routes,
         })
     }
 
@@ -678,9 +709,9 @@ impl ClusterCoordinator {
             .lock()
             .map_err(|_| MetatronError::Internal("cluster lock poisoned".into()))?;
         let mut groups = Vec::new();
-        for dg in g.meta.durable_groups.values() {
+        for (&gkey, dg) in &g.meta.durable_groups {
             let (role, local_lsn, peer_lsns) = if dg.primary_node == self.node_id {
-                if let Some(p) = g.primary_repl.get(&dg.ns_id) {
+                if let Some(p) = g.primary_repl.get(&gkey) {
                     let peers = p
                         .peers()
                         .iter()
@@ -691,13 +722,14 @@ impl ClusterCoordinator {
                     ("Primary".to_owned(), 0, Vec::new())
                 }
             } else if dg.replica_nodes.contains(&self.node_id) {
-                let lsn = g.replica_repl.get(&dg.ns_id).map_or(0, |r| r.applied_lsn);
+                let lsn = g.replica_repl.get(&gkey).map_or(0, |r| r.applied_lsn);
                 ("Replica".to_owned(), lsn, Vec::new())
             } else {
                 ("Observer".to_owned(), 0, Vec::new())
             };
             groups.push(ReplGroupStatus {
                 ns_id: NsId(dg.ns_id),
+                partition_id: dg.partition_id,
                 term_epoch: dg.term_epoch,
                 role,
                 primary_node: dg.primary_node,
@@ -870,14 +902,16 @@ impl ClusterCoordinator {
             }
             PeerWireMsg::ReplAppend {
                 ns_id,
+                partition_id,
                 term_epoch,
                 shard_id,
                 entries,
             } => {
-                self.handle_repl_append(state, ns_id, term_epoch, shard_id, entries);
+                self.handle_repl_append(state, ns_id, partition_id, term_epoch, shard_id, entries);
             }
             PeerWireMsg::ReplSnapshot {
                 ns_id,
+                partition_id,
                 term_epoch,
                 shard_id,
                 snapshot_lsn,
@@ -897,20 +931,22 @@ impl ClusterCoordinator {
                     crc32c,
                     compressed,
                 };
-                self.handle_repl_snapshot(state, ns_id, &chunk);
+                self.handle_repl_snapshot(state, ns_id, partition_id, &chunk);
             }
             PeerWireMsg::ReplAck {
                 ns_id,
+                partition_id,
                 replica_node_id,
                 term_epoch,
                 shard_id,
                 applied_lsn,
             } => {
+                let gkey = durable_group_key(ns_id, partition_id);
                 {
                     let Ok(mut g) = self.inner.lock() else {
                         return;
                     };
-                    if let Some(prim) = g.primary_repl.get_mut(&ns_id) {
+                    if let Some(prim) = g.primary_repl.get_mut(&gkey) {
                         let _ = prim.handle_ack(ReplAckMsg {
                             replica_node_id,
                             term_epoch,
@@ -927,17 +963,19 @@ impl ClusterCoordinator {
             }
             PeerWireMsg::ReplFence {
                 ns_id,
+                partition_id,
                 new_epoch,
                 new_primary_node_id,
             } => {
+                let gkey = durable_group_key(ns_id, partition_id);
                 let Ok(mut g) = self.inner.lock() else {
                     return;
                 };
-                let entry = g.fenced_epochs.entry(ns_id).or_insert(0);
+                let entry = g.fenced_epochs.entry(gkey).or_insert(0);
                 if new_epoch > *entry {
                     *entry = new_epoch;
                 }
-                if let Some(prim) = g.primary_repl.get_mut(&ns_id) {
+                if let Some(prim) = g.primary_repl.get_mut(&gkey) {
                     let _ = prim.fence(ReplFenceMsg {
                         new_epoch,
                         new_primary_node_id,
@@ -951,15 +989,17 @@ impl ClusterCoordinator {
         &self,
         state: &ServerState,
         ns_id: u32,
+        partition_id: u16,
         term_epoch: u64,
         shard_id: u16,
         entries: Vec<WireWalEntry>,
     ) {
+        let gkey = durable_group_key(ns_id, partition_id);
         let (records, max_lsn) = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
-            let rep = g.replica_repl.entry(ns_id).or_default();
+            let rep = g.replica_repl.entry(gkey).or_default();
             if term_epoch < rep.term_epoch {
                 return;
             }
@@ -998,13 +1038,13 @@ impl ClusterCoordinator {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
-            let rep = g.replica_repl.entry(ns_id).or_default();
+            let rep = g.replica_repl.entry(gkey).or_default();
             if max_lsn > rep.applied_lsn {
                 rep.applied_lsn = max_lsn;
             }
             g.meta
                 .durable_groups
-                .get(&ns_id)
+                .get(&gkey)
                 .and_then(|dg| g.meta.nodes.get(&dg.primary_node))
                 .map(|n| n.peer_addr.clone())
         };
@@ -1014,6 +1054,7 @@ impl ClusterCoordinator {
                 &addr,
                 &PeerWireMsg::ReplAck {
                     ns_id,
+                    partition_id,
                     replica_node_id: self.node_id,
                     term_epoch,
                     shard_id,
@@ -1023,7 +1064,14 @@ impl ClusterCoordinator {
         }
     }
 
-    fn handle_repl_snapshot(&self, state: &ServerState, ns_id: u32, chunk: &ReplSnapshotChunkMsg) {
+    fn handle_repl_snapshot(
+        &self,
+        state: &ServerState,
+        ns_id: u32,
+        partition_id: u16,
+        chunk: &ReplSnapshotChunkMsg,
+    ) {
+        let gkey = durable_group_key(ns_id, partition_id);
         let Ok(items) = decode_snapshot_chunk(chunk) else {
             return;
         };
@@ -1031,7 +1079,7 @@ impl ClusterCoordinator {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
-            let rep = g.replica_repl.entry(ns_id).or_default();
+            let rep = g.replica_repl.entry(gkey).or_default();
             if chunk.term_epoch < rep.term_epoch {
                 return;
             }
@@ -1114,7 +1162,7 @@ impl ClusterCoordinator {
             let ack_target = self.inner.lock().ok().and_then(|g| {
                 g.meta
                     .durable_groups
-                    .get(&ns_id)
+                    .get(&gkey)
                     .and_then(|dg| g.meta.nodes.get(&dg.primary_node))
                     .map(|n| n.peer_addr.clone())
             });
@@ -1123,6 +1171,7 @@ impl ClusterCoordinator {
                     &addr,
                     &PeerWireMsg::ReplAck {
                         ns_id,
+                        partition_id,
                         replica_node_id: self.node_id,
                         term_epoch: chunk.term_epoch,
                         shard_id: chunk.shard_id,
@@ -1140,7 +1189,7 @@ impl ClusterCoordinator {
     ) -> (
         Vec<(String, PeerWireMsg)>,
         Vec<LocalEffect>,
-        Option<metatron_raft::PersistedRaftState>,
+        Option<PersistedRaftState>,
     ) {
         let mut outbound = Vec::new();
         let mut effects = Vec::new();
@@ -1219,7 +1268,7 @@ impl ClusterCoordinator {
         state: &ServerState,
         outbound: Vec<(String, PeerWireMsg)>,
         effects: Vec<LocalEffect>,
-        persist_snap: Option<metatron_raft::PersistedRaftState>,
+        persist_snap: Option<PersistedRaftState>,
     ) {
         if let Some(snap) = persist_snap {
             let _ = save_raft_state(&self.raft_state_path, &snap);
@@ -1289,10 +1338,13 @@ impl ClusterCoordinator {
                 }
             }
             MetaCommand::PromoteDurablePrimary {
-                ns_id, new_primary, ..
+                ns_id,
+                partition_id,
+                new_primary,
+                ..
             } => {
                 if *new_primary == self.node_id {
-                    self.broadcast_fence(*ns_id);
+                    self.broadcast_fence(*ns_id, *partition_id);
                 }
             }
             MetaCommand::RegisterNode { .. }
@@ -1342,12 +1394,17 @@ impl ClusterCoordinator {
             let mut to_fence = Vec::new();
             let mut to_snap = Vec::new();
 
-            let groups: Vec<_> = inner.meta.durable_groups.values().cloned().collect();
-            for dg in groups {
+            let groups: Vec<_> = inner
+                .meta
+                .durable_groups
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect();
+            for (gkey, dg) in groups {
                 max_ep = max_ep.max(dg.term_epoch);
                 if dg.primary_node == self.node_id {
                     any_prim = true;
-                    let prim = inner.primary_repl.entry(dg.ns_id).or_insert_with(|| {
+                    let prim = inner.primary_repl.entry(gkey).or_insert_with(|| {
                         PrimaryShardRepl::new(0, dg.term_epoch, self.backlog_max_bytes)
                     });
                     if dg.term_epoch > prim.term_epoch() || prim.role() != ReplRole::Primary {
@@ -1358,6 +1415,7 @@ impl ClusterCoordinator {
                                     info.peer_addr.clone(),
                                     PeerWireMsg::ReplFence {
                                         ns_id: dg.ns_id,
+                                        partition_id: dg.partition_id,
                                         new_epoch: dg.term_epoch,
                                         new_primary_node_id: self.node_id,
                                     },
@@ -1366,6 +1424,11 @@ impl ClusterCoordinator {
                         }
                     }
                     let snap_lsn = prim.latest_lsn();
+                    let total_parts = inner
+                        .meta
+                        .namespaces
+                        .get(&dg.ns_id)
+                        .map_or(1, |e| e.durable_partitions.max(1));
                     for &rid in &dg.replica_nodes {
                         let needs_catchup = prim
                             .peers()
@@ -1377,13 +1440,15 @@ impl ClusterCoordinator {
                         {
                             to_snap.push((
                                 NsId(dg.ns_id),
+                                dg.partition_id,
+                                total_parts,
                                 info.peer_addr.clone(),
                                 dg.term_epoch,
                                 snap_lsn,
                             ));
                         }
                     }
-                } else if let Some(prim) = inner.primary_repl.get_mut(&dg.ns_id) {
+                } else if let Some(prim) = inner.primary_repl.get_mut(&gkey) {
                     let _ = prim.fence(ReplFenceMsg {
                         new_epoch: dg.term_epoch.max(prim.term_epoch() + 1),
                         new_primary_node_id: dg.primary_node,
@@ -1407,17 +1472,28 @@ impl ClusterCoordinator {
             self.pool.send(&addr, &msg);
         }
 
-        for (ns_id, addr, term_epoch, snap_lsn) in snapshot_targets {
-            let _ = self.stream_full_snapshot_to_replica(state, ns_id, &addr, term_epoch, snap_lsn);
+        for (ns_id, part, total_parts, addr, term_epoch, snap_lsn) in snapshot_targets {
+            let _ = self.stream_full_snapshot_to_replica(
+                state,
+                SnapshotSyncSpec {
+                    ns_id,
+                    partition_id: part,
+                    total_partitions: total_parts,
+                    replica_peer_addr: &addr,
+                    term_epoch,
+                    snapshot_lsn: snap_lsn,
+                },
+            );
         }
     }
 
-    fn broadcast_fence(&self, ns_id: u32) {
+    fn broadcast_fence(&self, ns_id: u32, partition_id: u16) {
+        let gkey = durable_group_key(ns_id, partition_id);
         let targets = {
             let Ok(g) = self.inner.lock() else {
                 return;
             };
-            let Some(dg) = g.meta.durable_groups.get(&ns_id) else {
+            let Some(dg) = g.meta.durable_groups.get(&gkey) else {
                 return;
             };
             g.meta
@@ -1429,6 +1505,7 @@ impl ClusterCoordinator {
                         n.peer_addr.clone(),
                         PeerWireMsg::ReplFence {
                             ns_id,
+                            partition_id,
                             new_epoch: dg.term_epoch,
                             new_primary_node_id: self.node_id,
                         },
@@ -1444,10 +1521,7 @@ impl ClusterCoordinator {
     pub fn stream_full_snapshot_to_replica(
         &self,
         state: &ServerState,
-        ns_id: NsId,
-        replica_peer_addr: &str,
-        term_epoch: u64,
-        snapshot_lsn: u64,
+        spec: SnapshotSyncSpec<'_>,
     ) -> Result<()> {
         let chunk_cfg = BackupChunkConfig {
             chunk_size_bytes: (state.config.backup.chunk_size_kb as usize).saturating_mul(1024),
@@ -1456,11 +1530,35 @@ impl ClusterCoordinator {
         };
         let mut all_items = Vec::new();
         for shard in &state.shards {
-            let sr = shard.call(ShardCommand::ExportSnapshot(Some(ns_id)), ProbeKind::None)?;
+            let sr = shard.call(
+                ShardCommand::ExportSnapshot(Some(spec.ns_id)),
+                ProbeKind::None,
+            )?;
             let ShardResponse::Snapshot(items) = sr.result? else {
                 continue;
             };
-            all_items.extend(items);
+            for item in items {
+                let belongs = match &item {
+                    SnapshotItem::Namespace(_) => true,
+                    SnapshotItem::Entry {
+                        ns_id: nid, key, ..
+                    } => {
+                        spec.total_partitions <= 1
+                            || (route_key_slot(*nid, key) % spec.total_partitions)
+                                == spec.partition_id
+                    }
+                    SnapshotItem::QueueJob {
+                        ns_id: nid, queue, ..
+                    } => {
+                        spec.total_partitions <= 1
+                            || (route_queue_slot(*nid, queue.as_bytes()) % spec.total_partitions)
+                                == spec.partition_id
+                    }
+                };
+                if belongs {
+                    all_items.push(item);
+                }
+            }
         }
         if all_items.is_empty() {
             return Ok(());
@@ -1469,20 +1567,30 @@ impl ClusterCoordinator {
         let total = chunks.len();
         for (idx, c) in chunks.into_iter().enumerate() {
             let msg = PeerWireMsg::ReplSnapshot {
-                ns_id: ns_id.0,
-                term_epoch,
+                ns_id: spec.ns_id.0,
+                partition_id: spec.partition_id,
+                term_epoch: spec.term_epoch,
                 shard_id: 0,
-                snapshot_lsn,
+                snapshot_lsn: spec.snapshot_lsn,
                 chunk_seq: c.chunk_seq,
                 is_last: idx + 1 == total,
                 raw_len: c.raw_len,
                 crc32c: c.crc32c,
                 compressed: c.compressed,
             };
-            self.pool.send(replica_peer_addr, &msg);
+            self.pool.send(spec.replica_peer_addr, &msg);
         }
         Ok(())
     }
+}
+
+pub struct SnapshotSyncSpec<'a> {
+    pub ns_id: NsId,
+    pub partition_id: u16,
+    pub total_partitions: u16,
+    pub replica_peer_addr: &'a str,
+    pub term_epoch: u64,
+    pub snapshot_lsn: u64,
 }
 
 fn handle_peer_stream(

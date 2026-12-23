@@ -1,7 +1,7 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,11 @@ use metatron_observability::{
 use metatron_wal::{WalRecord, WalWriter, replay_dir};
 use metatron_wire::SetReq;
 
+use crate::cluster::ClusterCoordinator;
+
 const WAL_STAGING_BYTES: usize = 256 * 1024;
+const WAL_GROUP_COMMIT_MAX_OPS: usize = 64;
+const WAL_GROUP_COMMIT_FLUSH_BYTES: usize = (WAL_STAGING_BYTES * 3) / 4;
 const WAL_SEGMENT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const TICK_INTERVAL: Duration = Duration::from_millis(1);
 const LOGISTICS_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -286,6 +290,7 @@ pub struct ShardResult {
 struct ShardEnvelope {
     cmd: ShardCommand,
     probe: ProbeKind,
+    wal_partition: u16,
     reply: SyncSender<ShardResult>,
 }
 
@@ -305,11 +310,21 @@ impl ShardHandle {
         cmd: ShardCommand,
         probe: ProbeKind,
     ) -> Result<mpsc::Receiver<ShardResult>> {
+        self.submit_part(cmd, probe, 0)
+    }
+
+    pub fn submit_part(
+        &self,
+        cmd: ShardCommand,
+        probe: ProbeKind,
+        wal_partition: u16,
+    ) -> Result<mpsc::Receiver<ShardResult>> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(ShardEnvelope {
                 cmd,
                 probe,
+                wal_partition,
                 reply: reply_tx,
             })
             .map_err(|_| MetatronError::Busy(format!("shard {} unavailable", self.core_id)))?;
@@ -317,7 +332,16 @@ impl ShardHandle {
     }
 
     pub fn call(&self, cmd: ShardCommand, probe: ProbeKind) -> Result<ShardResult> {
-        let rx = self.submit(cmd, probe)?;
+        self.call_part(cmd, probe, 0)
+    }
+
+    pub fn call_part(
+        &self,
+        cmd: ShardCommand,
+        probe: ProbeKind,
+        wal_partition: u16,
+    ) -> Result<ShardResult> {
+        let rx = self.submit_part(cmd, probe, wal_partition)?;
         rx.recv().map_err(|_| {
             MetatronError::Busy(format!("shard {} closed reply channel", self.core_id))
         })
@@ -397,6 +421,7 @@ pub fn spawn_shards(
     initial_namespaces: &[NamespaceSpec],
     pressure: Arc<MemoryPressureMonitor>,
     metrics: Arc<MetricsRegistry>,
+    cluster_slot: Arc<OnceLock<Arc<ClusterCoordinator>>>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<ShardHostHandles> {
     let core_count = hw.core_count.max(1);
@@ -438,6 +463,7 @@ pub fn spawn_shards(
             seed_ns,
             pressure: shard_pressure,
             registry: shard_registry,
+            cluster_slot: Arc::clone(&cluster_slot),
             logger: log_prod,
             min_log_level,
             rx,
@@ -511,6 +537,7 @@ struct FrontlineInit {
     seed_ns: Vec<NamespaceSpec>,
     pressure: Arc<MemoryPressureMonitor>,
     registry: Arc<MetricsRegistry>,
+    cluster_slot: Arc<OnceLock<Arc<ClusterCoordinator>>>,
     logger: LogProducer,
     min_log_level: LogLevel,
     rx: mpsc::Receiver<ShardEnvelope>,
@@ -526,6 +553,7 @@ fn run_frontline_loop(init: FrontlineInit) {
         seed_ns,
         pressure,
         registry,
+        cluster_slot,
         logger,
         min_log_level,
         rx,
@@ -592,40 +620,69 @@ fn run_frontline_loop(init: FrontlineInit) {
 
     let _ = ready_tx.send(Ok(()));
 
+    shard.set_wal_defer_commit(true);
     let mut next_tick = Instant::now() + TICK_INTERVAL;
+    let mut pending_replies: Vec<(SyncSender<ShardResult>, ShardResult)> =
+        Vec::with_capacity(WAL_GROUP_COMMIT_MAX_OPS);
 
     loop {
         let wait = next_tick.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
             Ok(env) => {
-                let stop = handle_envelope(
+                let mut stop = execute_or_stage_envelope(
                     core_id,
                     &mut shard,
                     env,
+                    &mut pending_replies,
                     &shard_metrics,
                     &registry,
                     &mut sync_cursor,
                 );
-                if stop {
-                    break;
+                if !stop {
+                    while pending_replies.len() < WAL_GROUP_COMMIT_MAX_OPS {
+                        if shard.wal_staging_used() >= WAL_GROUP_COMMIT_FLUSH_BYTES {
+                            break;
+                        }
+                        let Ok(next_env) = rx.try_recv() else {
+                            break;
+                        };
+                        if execute_or_stage_envelope(
+                            core_id,
+                            &mut shard,
+                            next_env,
+                            &mut pending_replies,
+                            &shard_metrics,
+                            &registry,
+                            &mut sync_cursor,
+                        ) {
+                            stop = true;
+                            break;
+                        }
+                        if pending_replies.is_empty() && Instant::now() >= next_tick {
+                            break;
+                        }
+                    }
                 }
-                while let Ok(next_env) = rx.try_recv() {
-                    let stop = handle_envelope(
+
+                if !pending_replies.is_empty()
+                    || shard.wal_has_uncommitted()
+                    || shard.has_captured_wal()
+                {
+                    flush_group_commit_batch(
                         core_id,
                         &mut shard,
-                        next_env,
+                        &cluster_slot,
+                        &mut pending_replies,
                         &shard_metrics,
                         &registry,
                         &mut sync_cursor,
                     );
-                    if stop {
-                        let _ = shard.wal_flush();
-                        sync_cursor.sync(&shard_metrics, registry.shard(core_id));
-                        return;
-                    }
-                    if Instant::now() >= next_tick {
-                        break;
-                    }
+                }
+
+                if stop {
+                    let _ = shard.wal_flush();
+                    sync_cursor.sync(&shard_metrics, registry.shard(core_id));
+                    return;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -644,10 +701,11 @@ fn run_frontline_loop(init: FrontlineInit) {
     sync_cursor.sync(&shard_metrics, registry.shard(core_id));
 }
 
-fn handle_envelope(
+fn execute_or_stage_envelope(
     core_id: usize,
     shard: &mut CoreShard,
     env: ShardEnvelope,
+    pending_replies: &mut Vec<(SyncSender<ShardResult>, ShardResult)>,
     shard_metrics: &CoreMetricsShard,
     registry: &MetricsRegistry,
     sync_cursor: &mut MetricsSyncCursor,
@@ -662,6 +720,7 @@ fn handle_envelope(
         return true;
     }
 
+    shard.set_wal_partition(env.wal_partition);
     let out = match env.probe {
         ProbeKind::None => {
             let mut probe = NoopProbe;
@@ -689,9 +748,67 @@ fn handle_envelope(
         }
     };
 
-    sync_cursor.sync(shard_metrics, registry.shard(core_id));
-    let _ = env.reply.send(out);
+    if pending_replies.is_empty() && !shard.wal_has_uncommitted() && !shard.has_captured_wal() {
+        sync_cursor.sync(shard_metrics, registry.shard(core_id));
+        let _ = env.reply.send(out);
+    } else {
+        pending_replies.push((env.reply, out));
+    }
     false
+}
+
+fn flush_group_commit_batch(
+    core_id: usize,
+    shard: &mut CoreShard,
+    cluster_slot: &OnceLock<Arc<ClusterCoordinator>>,
+    pending_replies: &mut Vec<(SyncSender<ShardResult>, ShardResult)>,
+    shard_metrics: &CoreMetricsShard,
+    registry: &MetricsRegistry,
+    sync_cursor: &mut MetricsSyncCursor,
+) {
+    let captured = shard.drain_captured_wal_partitioned();
+    let semisync_targets = if !captured.is_empty()
+        && let Some(cluster) = cluster_slot.get()
+    {
+        cluster.dispatch_captured_wal_batch(core_id, captured)
+    } else {
+        Vec::new()
+    };
+
+    let flush_start = Instant::now();
+    let flush_res = shard.wal_flush();
+    let flush_us = flush_start.elapsed().as_micros() as u64;
+
+    if flush_res.is_ok()
+        && !semisync_targets.is_empty()
+        && let Some(cluster) = cluster_slot.get()
+    {
+        cluster.wait_semisync_batch(&semisync_targets);
+    }
+
+    sync_cursor.sync(shard_metrics, registry.shard(core_id));
+
+    match flush_res {
+        Ok(_) => {
+            for (tx, mut out) in pending_replies.drain(..) {
+                if let Some(ref mut report) = out.analyze {
+                    report.wal_commit_us = report.wal_commit_us.saturating_add(flush_us);
+                }
+                let _ = tx.send(out);
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            for (tx, mut out) in pending_replies.drain(..) {
+                if out.result.is_ok() {
+                    out.result = Err(MetatronError::Internal(format!(
+                        "wal group commit failed: {msg}"
+                    )));
+                }
+                let _ = tx.send(out);
+            }
+        }
+    }
 }
 
 fn execute_command<P: OpProbe>(

@@ -428,6 +428,7 @@ pub struct NsCreateReq {
     pub spec: NamespaceSpec,
     pub replication_mode: ReplicationMode,
     pub replication_factor: u8,
+    pub durable_partitions: u16,
 }
 
 impl NsCreateReq {
@@ -436,6 +437,7 @@ impl NsCreateReq {
             spec,
             replication_mode: ReplicationMode::None,
             replication_factor: 1,
+            durable_partitions: 1,
         }
     }
 }
@@ -446,24 +448,31 @@ impl WirePayload for NsCreateReq {
         write_namespace_spec(&mut w, &self.spec)?;
         w.write_u8(self.replication_mode as u8);
         w.write_u8(self.replication_factor.max(1));
+        w.write_u16(self.durable_partitions.max(1));
         w.finish()
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = BinReader::new(bytes)?;
         let spec = read_namespace_spec(&mut r)?;
-        let (replication_mode, replication_factor) = if r.remaining() == 0 {
-            (ReplicationMode::None, 1)
+        let (replication_mode, replication_factor, durable_partitions) = if r.remaining() == 0 {
+            (ReplicationMode::None, 1, 1)
         } else {
             let mode = ReplicationMode::from_u8(r.read_u8()?)?;
             let rf = r.read_u8()?.max(1);
-            (mode, rf)
+            let parts = if r.remaining() == 0 {
+                1
+            } else {
+                r.read_u16()?.max(1)
+            };
+            (mode, rf, parts)
         };
         r.finish()?;
         Ok(Self {
             spec,
             replication_mode,
             replication_factor,
+            durable_partitions,
         })
     }
 }
@@ -2116,6 +2125,7 @@ pub struct ClusterNodeStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterDurableGroupStatus {
     pub ns_id: NsId,
+    pub partition_id: u16,
     pub term_epoch: u64,
     pub primary_node: u32,
     pub replica_nodes: Vec<u32>,
@@ -2155,6 +2165,7 @@ impl WirePayload for ClusterStatusResp {
         w.write_len(self.durable_groups.len())?;
         for g in &self.durable_groups {
             w.write_u32(g.ns_id.0);
+            w.write_u16(g.partition_id);
             w.write_u64(g.term_epoch);
             w.write_u32(g.primary_node);
             w.write_len(g.replica_nodes.len())?;
@@ -2191,10 +2202,11 @@ impl WirePayload for ClusterStatusResp {
                 alive,
             });
         }
-        let g_count = r.read_count(22)?;
+        let g_count = r.read_count(24)?;
         let mut durable_groups = Vec::with_capacity(g_count);
         for _ in 0..g_count {
             let ns_id = NsId(r.read_u32()?);
+            let partition_id = r.read_u16()?;
             let term_epoch = r.read_u64()?;
             let primary_node = r.read_u32()?;
             let r_count = r.read_count(4)?;
@@ -2206,6 +2218,7 @@ impl WirePayload for ClusterStatusResp {
             let replication_factor = r.read_u8()?;
             durable_groups.push(ClusterDurableGroupStatus {
                 ns_id,
+                partition_id,
                 term_epoch,
                 primary_node,
                 replica_nodes,
@@ -2235,10 +2248,20 @@ pub struct ClusterNodeEndpoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurablePartitionRoute {
+    pub ns_id: NsId,
+    pub partition_id: u16,
+    pub total_partitions: u16,
+    pub primary_node: u32,
+    pub replica_nodes: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterSlotsResp {
     pub topology_epoch: u64,
     pub slot_owners: Vec<u32>,
     pub nodes: Vec<ClusterNodeEndpoint>,
+    pub durable_routes: Vec<DurablePartitionRoute>,
 }
 
 impl WirePayload for ClusterSlotsResp {
@@ -2254,6 +2277,17 @@ impl WirePayload for ClusterSlotsResp {
             w.write_u32(n.node_id);
             w.write_str(&n.client_addr)?;
             w.write_bool(n.alive);
+        }
+        w.write_len(self.durable_routes.len())?;
+        for r in &self.durable_routes {
+            w.write_u32(r.ns_id.0);
+            w.write_u16(r.partition_id);
+            w.write_u16(r.total_partitions.max(1));
+            w.write_u32(r.primary_node);
+            w.write_len(r.replica_nodes.len())?;
+            for &rid in &r.replica_nodes {
+                w.write_u32(rid);
+            }
         }
         w.finish()
     }
@@ -2278,11 +2312,35 @@ impl WirePayload for ClusterSlotsResp {
                 alive,
             });
         }
+        let mut durable_routes = Vec::new();
+        if r.remaining() > 0 {
+            let d_count = r.read_count(16)?;
+            durable_routes.reserve(d_count);
+            for _ in 0..d_count {
+                let ns_id = NsId(r.read_u32()?);
+                let partition_id = r.read_u16()?;
+                let total_partitions = r.read_u16()?.max(1);
+                let primary_node = r.read_u32()?;
+                let rc = r.read_count(4)?;
+                let mut replica_nodes = Vec::with_capacity(rc);
+                for _ in 0..rc {
+                    replica_nodes.push(r.read_u32()?);
+                }
+                durable_routes.push(DurablePartitionRoute {
+                    ns_id,
+                    partition_id,
+                    total_partitions,
+                    primary_node,
+                    replica_nodes,
+                });
+            }
+        }
         r.finish()?;
         Ok(Self {
             topology_epoch,
             slot_owners,
             nodes,
+            durable_routes,
         })
     }
 }
@@ -2344,6 +2402,7 @@ impl WirePayload for ClusterLeaveReq {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClusterPromoteReq {
     pub ns_id: NsId,
+    pub partition_id: u16,
     pub new_primary: u32,
     pub min_epoch: u64,
 }
@@ -2354,6 +2413,7 @@ impl WirePayload for ClusterPromoteReq {
         w.write_u32(self.ns_id.0);
         w.write_u32(self.new_primary);
         w.write_u64(self.min_epoch);
+        w.write_u16(self.partition_id);
         w.finish()
     }
 
@@ -2362,9 +2422,11 @@ impl WirePayload for ClusterPromoteReq {
         let ns_id = NsId(r.read_u32()?);
         let new_primary = r.read_u32()?;
         let min_epoch = r.read_u64()?;
+        let partition_id = if r.remaining() == 0 { 0 } else { r.read_u16()? };
         r.finish()?;
         Ok(Self {
             ns_id,
+            partition_id,
             new_primary,
             min_epoch,
         })
@@ -2374,6 +2436,7 @@ impl WirePayload for ClusterPromoteReq {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplGroupStatus {
     pub ns_id: NsId,
+    pub partition_id: u16,
     pub term_epoch: u64,
     pub role: String,
     pub primary_node: u32,
@@ -2394,6 +2457,7 @@ impl WirePayload for ReplStatusResp {
         w.write_len(self.groups.len())?;
         for g in &self.groups {
             w.write_u32(g.ns_id.0);
+            w.write_u16(g.partition_id);
             w.write_u64(g.term_epoch);
             w.write_str(&g.role)?;
             w.write_u32(g.primary_node);
@@ -2410,10 +2474,11 @@ impl WirePayload for ReplStatusResp {
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = BinReader::new(bytes)?;
         let node_id = r.read_u32()?;
-        let g_count = r.read_count(28)?;
+        let g_count = r.read_count(30)?;
         let mut groups = Vec::with_capacity(g_count);
         for _ in 0..g_count {
             let ns_id = NsId(r.read_u32()?);
+            let partition_id = r.read_u16()?;
             let term_epoch = r.read_u64()?;
             let role = r.read_str()?;
             let primary_node = r.read_u32()?;
@@ -2427,6 +2492,7 @@ impl WirePayload for ReplStatusResp {
             }
             groups.push(ReplGroupStatus {
                 ns_id,
+                partition_id,
                 term_epoch,
                 role,
                 primary_node,
