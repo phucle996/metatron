@@ -53,7 +53,9 @@ run_sdk_checks() {
     cargo clippy --all-targets -- -D warnings
   )
   if command -v go >/dev/null 2>&1; then
-    echo "==> [SDK] Go binding"
+    echo "==> [SDK] Pure-Go MTR1 client (CGO_ENABLED=0)"
+    (cd "$ROOT_DIR/sdk/go" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...)
+    echo "==> [SDK] Go CGO binding"
     (cd "$ROOT_DIR/sdk/bindings/go" && go vet ./... && go test ./...)
   fi
   if command -v zig >/dev/null 2>&1; then
