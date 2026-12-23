@@ -2,11 +2,11 @@ use std::ptr::{self, NonNull};
 
 use metatron_core::{MetatronError, NsId, Result, align_up};
 
-pub const NUM_SIZE_CLASSES: usize = 12;
+pub const NUM_SIZE_CLASSES: usize = 15;
 pub const SIZE_CLASSES: [usize; NUM_SIZE_CLASSES] = [
-    32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+    32, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 ];
-pub const LARGE_CLASS: u8 = 12;
+pub const LARGE_CLASS: u8 = 15;
 pub const SLAB_PAGE_SIZE: usize = 65536;
 pub const MAX_LARGE_ALLOC: usize = 4 * 1024 * 1024;
 const OS_PAGE_SIZE: usize = 4096;

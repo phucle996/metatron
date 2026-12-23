@@ -181,6 +181,84 @@ impl IdentityStore {
             .collect()
     }
 
+    pub fn export_user(&self, username: &str) -> Option<&UserRecord> {
+        self.users.iter().find(|u| u.username == username)
+    }
+
+    pub fn hash_password_parts(password: &str) -> Result<([u8; 16], [u8; 32])> {
+        if password.is_empty() {
+            return Err(MetatronError::InvalidArgument(
+                "password must not be empty".into(),
+            ));
+        }
+        hash_password(password)
+    }
+
+    pub fn apply_replicated_grant(
+        &mut self,
+        username: &str,
+        salt: Option<[u8; 16]>,
+        pass_hash: Option<[u8; 32]>,
+        ns_id: NsId,
+        perms: PermMask,
+    ) -> Result<()> {
+        validate_username(username)?;
+        validate_perm_mask(perms)?;
+
+        let mut next_users = self.users.clone();
+        if let Some(user) = next_users.iter_mut().find(|u| u.username == username) {
+            if let (Some(s), Some(h)) = (salt, pass_hash) {
+                user.salt = s;
+                user.pass_hash = h;
+            }
+            if let Some(grant) = user.grants.iter_mut().find(|g| g.ns_id == ns_id) {
+                grant.perms = perms;
+            } else {
+                user.grants.push(UserGrant { ns_id, perms });
+                user.grants.sort_by_key(|g| g.ns_id);
+            }
+            user.enabled = true;
+        } else {
+            let (Some(s), Some(h)) = (salt, pass_hash) else {
+                return Err(MetatronError::InvalidArgument(
+                    "replicated new user requires password salt and hash".into(),
+                ));
+            };
+            next_users.push(UserRecord {
+                username: username.to_owned(),
+                salt: s,
+                pass_hash: h,
+                grants: vec![UserGrant { ns_id, perms }],
+                enabled: true,
+            });
+            next_users.sort_by(|a, b| a.username.cmp(&b.username));
+        }
+
+        let encoded = encode_records(&next_users)?;
+        write_atomic_0600(&self.path, &encoded)?;
+        self.users = next_users;
+        Ok(())
+    }
+
+    pub fn apply_replicated_revoke(&mut self, username: &str, ns_id: NsId) -> Result<()> {
+        if username == ROOT_USERNAME && ns_id == SYSTEM_NS_ID {
+            return Ok(());
+        }
+        let mut next_users = self.users.clone();
+        let Some(user) = next_users.iter_mut().find(|u| u.username == username) else {
+            return Ok(());
+        };
+        let prev_len = user.grants.len();
+        user.grants.retain(|g| g.ns_id != ns_id);
+        if user.grants.len() == prev_len {
+            return Ok(());
+        }
+        let encoded = encode_records(&next_users)?;
+        write_atomic_0600(&self.path, &encoded)?;
+        self.users = next_users;
+        Ok(())
+    }
+
     fn persist(&self) -> Result<()> {
         let encoded = encode_records(&self.users)?;
         write_atomic_0600(&self.path, &encoded)

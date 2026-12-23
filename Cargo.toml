@@ -10,6 +10,8 @@ members = [
     "crates/metatron-backup",
     "crates/metatron-observability",
     "crates/metatron-wire",
+    "crates/metatron-raft",
+    "crates/metatron-repl",
     "crates/metatron-server",
     "crates/metatron-ctl",
     "crates/metatron-sim",
@@ -31,6 +33,8 @@ metatron-engine = { path = "crates/metatron-engine" }
 metatron-backup = { path = "crates/metatron-backup" }
 metatron-observability = { path = "crates/metatron-observability" }
 metatron-wire = { path = "crates/metatron-wire" }
+metatron-raft = { path = "crates/metatron-raft" }
+metatron-repl = { path = "crates/metatron-repl" }
 metatron-server = { path = "crates/metatron-server" }
 metatron-ctl = { path = "crates/metatron-ctl" }
 metatron-sim = { path = "crates/metatron-sim" }

@@ -1784,3 +1784,63 @@ impl WirePayload for BitOpResp {
         })
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterNodeEndpoint {
+    pub node_id: u32,
+    pub client_addr: String,
+    pub alive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterSlotsResp {
+    pub topology_epoch: u64,
+    pub slot_owners: Vec<u32>,
+    pub nodes: Vec<ClusterNodeEndpoint>,
+}
+
+impl WirePayload for ClusterSlotsResp {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_u64(self.topology_epoch);
+        w.write_len(self.slot_owners.len())?;
+        for &owner in &self.slot_owners {
+            w.write_u32(owner);
+        }
+        w.write_len(self.nodes.len())?;
+        for n in &self.nodes {
+            w.write_u32(n.node_id);
+            w.write_str(&n.client_addr)?;
+            w.write_bool(n.alive);
+        }
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let topology_epoch = r.read_u64()?;
+        let s_count = r.read_count(4)?;
+        let mut slot_owners = Vec::with_capacity(s_count);
+        for _ in 0..s_count {
+            slot_owners.push(r.read_u32()?);
+        }
+        let n_count = r.read_count(9)?;
+        let mut nodes = Vec::with_capacity(n_count);
+        for _ in 0..n_count {
+            let node_id = r.read_u32()?;
+            let client_addr = r.read_str()?;
+            let alive = r.read_bool()?;
+            nodes.push(ClusterNodeEndpoint {
+                node_id,
+                client_addr,
+                alive,
+            });
+        }
+        r.finish()?;
+        Ok(Self {
+            topology_epoch,
+            slot_owners,
+            nodes,
+        })
+    }
+}

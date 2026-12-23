@@ -35,3 +35,14 @@ chunk_timeout_ms = 30000
 # key_path = "/etc/metatron/server.key"
 # ca_cert_path = "/etc/metatron/ca.crt"
 # require_client_cert = false
+
+# [cluster]
+# enabled = true
+# peer_addr = "127.0.0.1:7532"
+# advertise_client_addr = "127.0.0.1:7432"
+# peers = "1=127.0.0.1:7532,2=127.0.0.1:7533,3=127.0.0.1:7534"
+# heartbeat_ms = 50
+# election_timeout_min_ms = 200
+# election_timeout_max_ms = 400
+# repl_backlog_mb = 64
+# semisync_timeout_ms = 2000

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use metatron_core::{MetatronError, Result};
 
-use crate::types::{LogFormat, LogLevel, MetatronConfig, TlsConfig};
+use crate::types::{ClusterPeerConfig, LogFormat, LogLevel, MetatronConfig, TlsConfig};
 
 const FORBIDDEN_CORE_KEYS: &[&str] = &["cores", "worker_cores", "num_cores", "worker_threads"];
 
@@ -15,6 +15,7 @@ enum Section {
     Memory,
     Observability,
     Backup,
+    Cluster,
 }
 
 impl Section {
@@ -25,6 +26,7 @@ impl Section {
             Self::Memory => "memory.",
             Self::Observability => "observability.",
             Self::Backup => "backup.",
+            Self::Cluster => "cluster.",
         }
     }
 }
@@ -68,6 +70,7 @@ pub fn from_toml_str(input: &str) -> Result<MetatronConfig> {
                 "memory" => Section::Memory,
                 "observability" => Section::Observability,
                 "backup" => Section::Backup,
+                "cluster" => Section::Cluster,
                 other => {
                     return Err(parse_err(
                         line_no,
@@ -199,6 +202,35 @@ pub fn from_toml_str(input: &str) -> Result<MetatronConfig> {
                 cfg.backup.chunk_timeout_ms = parse_u64(val_trimmed, line_no)?;
             }
 
+            "cluster.enabled" => {
+                cfg.cluster.enabled = parse_bool(val_trimmed, line_no)?;
+            }
+            "cluster.peer_addr" => {
+                cfg.cluster.peer_addr = parse_string(val_trimmed, line_no)?;
+            }
+            "cluster.advertise_client_addr" => {
+                cfg.cluster.advertise_client_addr = parse_string(val_trimmed, line_no)?;
+            }
+            "cluster.peers" => {
+                let raw = parse_string(val_trimmed, line_no)?;
+                cfg.cluster.peers = parse_cluster_peers(&raw, line_no)?;
+            }
+            "cluster.heartbeat_ms" => {
+                cfg.cluster.heartbeat_ms = parse_u64(val_trimmed, line_no)?;
+            }
+            "cluster.election_timeout_min_ms" => {
+                cfg.cluster.election_timeout_min_ms = parse_u64(val_trimmed, line_no)?;
+            }
+            "cluster.election_timeout_max_ms" => {
+                cfg.cluster.election_timeout_max_ms = parse_u64(val_trimmed, line_no)?;
+            }
+            "cluster.repl_backlog_mb" => {
+                cfg.cluster.repl_backlog_mb = parse_u64(val_trimmed, line_no)?;
+            }
+            "cluster.semisync_timeout_ms" => {
+                cfg.cluster.semisync_timeout_ms = parse_u64(val_trimmed, line_no)?;
+            }
+
             _ => {
                 return Err(parse_err(
                     line_no,
@@ -321,6 +353,29 @@ fn parse_u64(raw: &str, line_no: usize) -> Result<u64> {
     clean_int(raw, line_no)?
         .parse::<u64>()
         .map_err(|_| parse_err(line_no, &format!("expected u64, got '{raw}'")))
+}
+
+fn parse_cluster_peers(raw: &str, line_no: usize) -> Result<Vec<ClusterPeerConfig>> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let entry = item.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((id_str, addr_str)) = entry.split_once('=') else {
+            return Err(parse_err(
+                line_no,
+                &format!("cluster.peers entry must be 'node_id=host:port', got '{entry}'"),
+            ));
+        };
+        let node_id = id_str
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| parse_err(line_no, &format!("invalid cluster peer node_id '{id_str}'")))?;
+        let peer_addr = addr_str.trim().to_owned();
+        out.push(ClusterPeerConfig { node_id, peer_addr });
+    }
+    Ok(out)
 }
 
 fn parse_err(line_no: usize, msg: &str) -> MetatronError {

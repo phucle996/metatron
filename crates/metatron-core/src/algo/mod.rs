@@ -113,3 +113,13 @@ pub fn route_key_core(ns_id: NsId, key: &[u8], core_count: usize) -> usize {
 pub fn route_queue_core(ns_id: NsId, queue_name: &[u8], core_count: usize) -> usize {
     route_key_core(ns_id, queue_name, core_count)
 }
+
+#[inline]
+pub fn route_key_slot(ns_id: NsId, key: &[u8]) -> u16 {
+    (fast_hash_key(ns_id, key) & ((crate::types::ids::CLUSTER_SLOTS as u64) - 1)) as u16
+}
+
+#[inline]
+pub fn route_queue_slot(ns_id: NsId, queue_name: &[u8]) -> u16 {
+    route_key_slot(ns_id, queue_name)
+}

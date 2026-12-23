@@ -290,6 +290,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "metatron-raft"
+version = "0.1.0"
+dependencies = [
+ "metatron-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "metatron-repl"
+version = "0.1.0"
+dependencies = [
+ "metatron-backup",
+ "metatron-core",
+ "metatron-engine",
+ "metatron-mem",
+ "metatron-observability",
+ "metatron-wal",
+ "serde",
+ "zstd",
+]
+
+[[package]]
 name = "metatron-server"
 version = "0.1.0"
 dependencies = [
@@ -304,6 +327,8 @@ dependencies = [
  "metatron-identity",
  "metatron-mem",
  "metatron-observability",
+ "metatron-raft",
+ "metatron-repl",
  "metatron-wal",
  "metatron-wire",
  "rustls",
@@ -322,8 +347,11 @@ dependencies = [
  "metatron-engine",
  "metatron-mem",
  "metatron-observability",
+ "metatron-raft",
+ "metatron-repl",
  "metatron-wal",
  "metatron-wire",
+ "serde_json",
 ]
 
 [[package]]

@@ -20,7 +20,7 @@ use metatron_observability::{
     ActiveOpProbe, AnalyzeReport, CoreMetricsShard, LogFormat, LogLevel, LogProducer,
     MetricsRegistry, NoopProbe, OpProbe, log_channel,
 };
-use metatron_wal::{WalWriter, replay_dir};
+use metatron_wal::{WalRecord, WalWriter, replay_dir};
 use metatron_wire::SetReq;
 
 const WAL_STAGING_BYTES: usize = 256 * 1024;
@@ -236,6 +236,10 @@ pub enum ShardCommand {
     NamespaceStats(NsId),
     ExportSnapshot(Option<NsId>),
     ImportSnapshot(Vec<SnapshotItem>),
+    SetFencingEpoch(u64),
+    SetWalCapture(bool),
+    DrainCapturedWal,
+    ReplayWal(Vec<WalRecord>),
     WalFlush,
     Shutdown,
 }
@@ -270,6 +274,7 @@ pub enum ShardResponse {
     },
     NsStats(NsRuntimeStats),
     Snapshot(Vec<SnapshotItem>),
+    CapturedWal(Vec<WalRecord>),
     WalLsn(u64),
 }
 
@@ -1033,11 +1038,26 @@ fn execute_command<P: OpProbe>(
         ShardCommand::NamespaceStats(ns_id) => {
             Ok(ShardResponse::NsStats(shard.namespace_stats(ns_id)?))
         }
-        ShardCommand::ExportSnapshot(ns_filter) => {
-            Ok(ShardResponse::Snapshot(shard.export_snapshot(ns_filter)))
-        }
+        ShardCommand::ExportSnapshot(ns_filter) => Ok(ShardResponse::Snapshot(
+            shard.export_durable_snapshot(ns_filter),
+        )),
         ShardCommand::ImportSnapshot(items) => {
             let _ = shard.import_snapshot(&items)?;
+            Ok(ShardResponse::Ok)
+        }
+        ShardCommand::SetFencingEpoch(epoch) => {
+            shard.set_fencing_epoch(epoch);
+            Ok(ShardResponse::Ok)
+        }
+        ShardCommand::SetWalCapture(enabled) => {
+            shard.set_wal_capture(enabled);
+            Ok(ShardResponse::Ok)
+        }
+        ShardCommand::DrainCapturedWal => {
+            Ok(ShardResponse::CapturedWal(shard.drain_captured_wal()))
+        }
+        ShardCommand::ReplayWal(records) => {
+            shard.replay_wal(&records)?;
             Ok(ShardResponse::Ok)
         }
         ShardCommand::WalFlush => Ok(ShardResponse::WalLsn(shard.wal_flush()?)),

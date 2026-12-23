@@ -15,11 +15,13 @@ pub use frame::{
 };
 pub use payload::{
     AuthReq, AuthResp, BackupRunReq, BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp,
-    BitOpReq, BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ErrResp,
-    HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq,
-    LeaseRenewReq, LeaseResp, MGetReq, MGetResp, MSetReq, NsCreateReq, NsDropReq, NsListResp,
-    NsStatsResp, QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq,
-    QEnqueueReq, QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp,
-    RateLimitReq, RateLimitResp, RestoreRunReq, SetReq, TouchReq, TtlResp, UserGrantReq,
-    UserRevokeReq, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
+    BitOpReq, BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp,
+    ClusterDurableGroupStatus, ClusterJoinReq, ClusterLeaveReq, ClusterNodeEndpoint,
+    ClusterNodeStatus, ClusterPromoteReq, ClusterSlotsResp, ClusterStatusResp, ErrResp, HDelReq,
+    HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq,
+    LeaseResp, MGetReq, MGetResp, MSetReq, NsCreateReq, NsDropReq, NsListResp, NsStatsResp,
+    QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq,
+    QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq,
+    RateLimitResp, ReplGroupStatus, ReplStatusResp, RestoreRunReq, SetReq, TouchReq, TtlResp,
+    UserGrantReq, UserRevokeReq, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
 };

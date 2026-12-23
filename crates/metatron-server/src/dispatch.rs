@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
 use metatron_backup::{
@@ -11,10 +11,10 @@ use metatron_backup::{
 };
 use metatron_config::MetatronConfig;
 use metatron_core::{
-    FLAG_ANALYZE, FLAG_CACHE_SKIPPED_PRESSURE, FLAG_CHUNK_END, FLAG_CHUNK_MORE, FLAG_CRC32C,
-    FLAG_DEDUP_CACHE_HIT, FLAG_PERF, HardwareProfile, MTR1_MAGIC, MTR1_MAX_FRAME_LEN, MTR1_VERSION,
-    MetatronError, MtrOp, NamespaceSpec, NsId, PermMask, Result, SYSTEM_NS_ID, route_key_core,
-    route_queue_core,
+    CLUSTER_SLOTS, FLAG_ANALYZE, FLAG_CACHE_SKIPPED_PRESSURE, FLAG_CHUNK_END, FLAG_CHUNK_MORE,
+    FLAG_CRC32C, FLAG_DEDUP_CACHE_HIT, FLAG_PERF, FLAG_READ_REPLICA, HardwareProfile, MTR1_MAGIC,
+    MTR1_MAX_FRAME_LEN, MTR1_VERSION, MetatronError, MtrOp, NamespaceSpec, NsId, PermMask, Result,
+    SYSTEM_NS_ID, epoch_millis, route_key_core, route_key_slot, route_queue_core, route_queue_slot,
 };
 use metatron_engine::{SnapshotItem, eval_bitop};
 use metatron_identity::{AuthSession, IdentityStore, SecretSealer, require_perm};
@@ -22,18 +22,22 @@ use metatron_mem::MemoryPressureMonitor;
 use metatron_observability::{
     ActiveOpProbe, AnalyzeReport, MetricsRegistry, PmuMode, SlowQueryRing,
 };
+use metatron_raft::MetaCommand;
 use metatron_wire::{
     AuthReq, AuthResp, BackupRunReq, BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp,
-    BitOpReq, BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ErrResp,
-    HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq,
-    LeaseRenewReq, LeaseResp, MGetReq, MGetResp, MSetReq, MtrFrame, MtrHeader, NsCreateReq,
-    NsDropReq, NsListResp, NsStatsResp, QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp,
-    QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq,
-    QStatsResp, RateLimitReq, RateLimitResp, RestoreRunReq, SetReq, TouchReq, TtlResp,
-    UserGrantReq, UserRevokeReq, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
+    BitOpReq, BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp,
+    ClusterJoinReq, ClusterLeaveReq, ClusterNodeEndpoint, ClusterNodeStatus, ClusterPromoteReq,
+    ClusterSlotsResp, ClusterStatusResp, ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, IncrResp,
+    KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MGetReq, MGetResp, MSetReq,
+    MtrFrame, MtrHeader, NsCreateReq, NsDropReq, NsListResp, NsStatsResp, QAckReq, QAckResp,
+    QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq,
+    QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq, RateLimitResp, ReplStatusResp,
+    RestoreRunReq, SetReq, TouchReq, TtlResp, UserGrantReq, UserRevokeReq, ValueResp, WirePayload,
+    ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
 };
 
 use crate::catalog::NsCatalog;
+use crate::cluster::ClusterCoordinator;
 use crate::shard_host::{ProbeKind, ShardCommand, ShardHandle, ShardResponse};
 
 pub struct ServerState {
@@ -46,9 +50,16 @@ pub struct ServerState {
     pub config: MetatronConfig,
     pub hw: HardwareProfile,
     pub sealer: SecretSealer,
+    pub cluster: OnceLock<Arc<ClusterCoordinator>>,
     pub shutdown_flag: Arc<AtomicBool>,
     pub boot_ms: u64,
     pub slowlog_threshold_us: u64,
+}
+
+impl ServerState {
+    pub fn cluster_slot_init(&self, coord: Arc<ClusterCoordinator>) {
+        let _ = self.cluster.set(coord);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -230,33 +241,46 @@ fn dispatch_inner(
             ensure_system_ns(auth).map_err(|e| (e, 0, Vec::new()))?;
             let req = NsCreateReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
             req.spec.validate().map_err(|e| (e, 0, Vec::new()))?;
-            {
-                let mut cat = state.catalog.write().map_err(|_| {
-                    (
-                        MetatronError::Internal("catalog lock poisoned".into()),
-                        0,
-                        Vec::new(),
+            if let Some(cluster) = state.cluster.get() {
+                cluster
+                    .propose_and_wait(
+                        state,
+                        MetaCommand::CreateNamespace {
+                            spec: req.spec.clone(),
+                            replication_mode: req.replication_mode,
+                            replication_factor: req.replication_factor,
+                        },
                     )
-                })?;
-                cat.insert(req.spec.clone())
                     .map_err(|e| (e, 0, Vec::new()))?;
-            }
-            let mut registered_cores = Vec::with_capacity(n_shards);
-            for shard in &state.shards {
-                match shard.call(
-                    ShardCommand::RegisterNamespace(req.spec.clone()),
-                    ProbeKind::None,
-                ) {
-                    Ok(sr) => match sr.result {
-                        Ok(_) => registered_cores.push(shard.core_id()),
+            } else {
+                {
+                    let mut cat = state.catalog.write().map_err(|_| {
+                        (
+                            MetatronError::Internal("catalog lock poisoned".into()),
+                            0,
+                            Vec::new(),
+                        )
+                    })?;
+                    cat.insert(req.spec.clone())
+                        .map_err(|e| (e, 0, Vec::new()))?;
+                }
+                let mut registered_cores = Vec::with_capacity(n_shards);
+                for shard in &state.shards {
+                    match shard.call(
+                        ShardCommand::RegisterNamespace(req.spec.clone()),
+                        ProbeKind::None,
+                    ) {
+                        Ok(sr) => match sr.result {
+                            Ok(_) => registered_cores.push(shard.core_id()),
+                            Err(e) => {
+                                rollback_ns_create(state, req.spec.ns_id, &registered_cores);
+                                return Err((e, shard.core_id(), Vec::new()));
+                            }
+                        },
                         Err(e) => {
                             rollback_ns_create(state, req.spec.ns_id, &registered_cores);
                             return Err((e, shard.core_id(), Vec::new()));
                         }
-                    },
-                    Err(e) => {
-                        rollback_ns_create(state, req.spec.ns_id, &registered_cores);
-                        return Err((e, shard.core_id(), Vec::new()));
                     }
                 }
             }
@@ -276,21 +300,27 @@ fn dispatch_inner(
         MtrOp::NsDrop => {
             ensure_system_ns(auth).map_err(|e| (e, 0, Vec::new()))?;
             let req = NsDropReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
-            {
-                let mut cat = state.catalog.write().map_err(|_| {
-                    (
-                        MetatronError::Internal("catalog lock poisoned".into()),
-                        0,
-                        Vec::new(),
-                    )
-                })?;
-                cat.remove(req.ns_id).map_err(|e| (e, 0, Vec::new()))?;
-            }
-            for shard in &state.shards {
-                let sr = shard
-                    .call(ShardCommand::DropNamespace(req.ns_id), ProbeKind::None)
-                    .map_err(|e| (e, shard.core_id(), Vec::new()))?;
-                sr.result.map_err(|e| (e, shard.core_id(), Vec::new()))?;
+            if let Some(cluster) = state.cluster.get() {
+                cluster
+                    .propose_and_wait(state, MetaCommand::DropNamespace { ns_id: req.ns_id.0 })
+                    .map_err(|e| (e, 0, Vec::new()))?;
+            } else {
+                {
+                    let mut cat = state.catalog.write().map_err(|_| {
+                        (
+                            MetatronError::Internal("catalog lock poisoned".into()),
+                            0,
+                            Vec::new(),
+                        )
+                    })?;
+                    cat.remove(req.ns_id).map_err(|e| (e, 0, Vec::new()))?;
+                }
+                for shard in &state.shards {
+                    let sr = shard
+                        .call(ShardCommand::DropNamespace(req.ns_id), ProbeKind::None)
+                        .map_err(|e| (e, shard.core_id(), Vec::new()))?;
+                    sr.result.map_err(|e| (e, shard.core_id(), Vec::new()))?;
+                }
             }
             let payload = BoolResp {
                 ok: true,
@@ -336,7 +366,50 @@ fn dispatch_inner(
                     Vec::new(),
                 ));
             }
-            {
+            if let Some(cluster) = state.cluster.get() {
+                let (password_salt, password_hash) = if let Some(ref pw) = req.password {
+                    let (s, h) =
+                        IdentityStore::hash_password_parts(pw).map_err(|e| (e, 0, Vec::new()))?;
+                    (Some(s.to_vec()), Some(h.to_vec()))
+                } else {
+                    let existing = state
+                        .identity
+                        .read()
+                        .map_err(|_| {
+                            (
+                                MetatronError::Internal("identity lock poisoned".into()),
+                                0,
+                                Vec::new(),
+                            )
+                        })?
+                        .export_user(&req.username)
+                        .cloned();
+                    match existing {
+                        Some(u) => (Some(u.salt.to_vec()), Some(u.pass_hash.to_vec())),
+                        None => {
+                            return Err((
+                                MetatronError::InvalidArgument(
+                                    "password is required when creating a new user".into(),
+                                ),
+                                0,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                };
+                cluster
+                    .propose_and_wait(
+                        state,
+                        MetaCommand::UpsertUserGrant {
+                            username: req.username.clone(),
+                            password_salt,
+                            password_hash,
+                            ns_id: req.ns_id.0,
+                            perms: req.perms,
+                        },
+                    )
+                    .map_err(|e| (e, 0, Vec::new()))?;
+            } else {
                 let mut id_store = state.identity.write().map_err(|_| {
                     (
                         MetatronError::Internal("identity lock poisoned".into()),
@@ -372,7 +445,17 @@ fn dispatch_inner(
                     Vec::new(),
                 ));
             }
-            {
+            if let Some(cluster) = state.cluster.get() {
+                cluster
+                    .propose_and_wait(
+                        state,
+                        MetaCommand::RevokeUserGrant {
+                            username: req.username.clone(),
+                            ns_id: req.ns_id.0,
+                        },
+                    )
+                    .map_err(|e| (e, 0, Vec::new()))?;
+            } else {
                 let mut id_store = state.identity.write().map_err(|_| {
                     (
                         MetatronError::Internal("identity lock poisoned".into()),
@@ -476,6 +559,8 @@ fn dispatch_inner(
         }
         MtrOp::Get => {
             let req = KeyReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, false, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -506,6 +591,8 @@ fn dispatch_inner(
         }
         MtrOp::Set => {
             let req = SetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -524,6 +611,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -539,6 +627,10 @@ fn dispatch_inner(
         }
         MtrOp::MGet => {
             let req = MGetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            for key in &req.keys {
+                check_key_route(state, req_ns, key, false, hdr.flags)
+                    .map_err(|e| (e, 0, key.clone()))?;
+            }
             let total = req.keys.len();
             let mut per_core: Vec<(Vec<usize>, Vec<Vec<u8>>)> =
                 (0..n_shards).map(|_| (Vec::new(), Vec::new())).collect();
@@ -603,6 +695,10 @@ fn dispatch_inner(
         }
         MtrOp::MSet => {
             let req = MSetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            for item in &req.items {
+                check_key_route(state, req_ns, &item.key, true, hdr.flags)
+                    .map_err(|e| (e, 0, item.key.clone()))?;
+            }
             let mut per_core: Vec<Vec<SetReq>> = (0..n_shards).map(|_| Vec::new()).collect();
             for item in req.items {
                 let owner = route_key_core(req_ns, &item.key, n_shards);
@@ -637,6 +733,8 @@ fn dispatch_inner(
                     )
                 })?;
                 let _ = sr.result.map_err(|e| (e, core_id, Vec::new()))?;
+                replicate_if_durable(state, req_ns, core_id)
+                    .map_err(|e| (e, core_id, Vec::new()))?;
                 merge_analyze(&mut merged, sr.analyze, touched > 1);
             }
 
@@ -655,6 +753,8 @@ fn dispatch_inner(
         }
         MtrOp::Del => {
             let req = KeyReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -670,6 +770,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -685,6 +786,8 @@ fn dispatch_inner(
         }
         MtrOp::Cas => {
             let req = CasReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -704,6 +807,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = CasResp {
                 swapped,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -719,6 +823,8 @@ fn dispatch_inner(
         }
         MtrOp::Incr => {
             let req = IncrReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -736,6 +842,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = IncrResp {
                 value,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -751,6 +858,8 @@ fn dispatch_inner(
         }
         MtrOp::Ttl => {
             let req = KeyReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, false, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -783,6 +892,8 @@ fn dispatch_inner(
         }
         MtrOp::Touch => {
             let req = TouchReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -799,6 +910,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -814,6 +926,8 @@ fn dispatch_inner(
         }
         MtrOp::RateLimit => {
             let req = RateLimitReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -833,6 +947,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = RateLimitResp {
                 allowed: out.allowed,
                 remaining: out.remaining.min(u64::from(u32::MAX)) as u32,
@@ -850,6 +965,8 @@ fn dispatch_inner(
         }
         MtrOp::LeaseAcquire => {
             let req = LeaseAcquireReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -867,6 +984,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = LeaseResp {
                 acquired: out.acquired,
                 fencing_token: out.fencing_token,
@@ -883,6 +1001,8 @@ fn dispatch_inner(
         }
         MtrOp::LeaseRenew => {
             let req = LeaseRenewReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -901,6 +1021,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = LeaseResp {
                 acquired: out.acquired,
                 fencing_token: out.fencing_token,
@@ -917,6 +1038,8 @@ fn dispatch_inner(
         }
         MtrOp::LeaseRelease => {
             let req = LeaseReleaseReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -934,6 +1057,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -949,6 +1073,8 @@ fn dispatch_inner(
         }
         MtrOp::HGet => {
             let req = HGetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, false, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -980,6 +1106,8 @@ fn dispatch_inner(
         }
         MtrOp::HSet => {
             let req = HSetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -998,6 +1126,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1013,6 +1142,8 @@ fn dispatch_inner(
         }
         MtrOp::HDel => {
             let req = HDelReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -1029,6 +1160,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1044,6 +1176,8 @@ fn dispatch_inner(
         }
         MtrOp::ZAdd => {
             let req = ZAddReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -1062,6 +1196,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1077,6 +1212,8 @@ fn dispatch_inner(
         }
         MtrOp::ZRange => {
             let req = ZRangeReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, false, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -1110,6 +1247,8 @@ fn dispatch_inner(
         }
         MtrOp::ZRem => {
             let req = ZRemReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -1126,6 +1265,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1141,6 +1281,8 @@ fn dispatch_inner(
         }
         MtrOp::BitSet => {
             let req = BitSetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -1160,6 +1302,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok: prev,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1175,6 +1318,8 @@ fn dispatch_inner(
         }
         MtrOp::BitGet => {
             let req = BitGetReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, false, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -1206,6 +1351,8 @@ fn dispatch_inner(
         }
         MtrOp::BitCount => {
             let req = BitCountReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, false, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -1239,6 +1386,8 @@ fn dispatch_inner(
         }
         MtrOp::BitPos => {
             let req = BitPosReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, false, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -1272,6 +1421,8 @@ fn dispatch_inner(
         }
         MtrOp::BitMask => {
             let req = BitMaskReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.key.clone()))?;
             let owner = route_key_core(req_ns, &req.key, n_shards);
             let preview = req.key.clone();
             let sr = state.shards[owner]
@@ -1292,6 +1443,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BitMaskResp {
                 previous: out.previous,
                 current: out.current,
@@ -1309,6 +1461,8 @@ fn dispatch_inner(
         }
         MtrOp::BitOp => {
             let req = BitOpReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_key_route(state, req_ns, &req.dst_key, true, hdr.flags)
+                .map_err(|e| (e, 0, req.dst_key.clone()))?;
             let dst_owner = route_key_core(req_ns, &req.dst_key, n_shards);
             let preview = req.dst_key.clone();
             let total = req.src_keys.len();
@@ -1390,6 +1544,8 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), dst_owner, preview));
             };
+            replicate_if_durable(state, req_ns, dst_owner)
+                .map_err(|e| (e, dst_owner, preview.clone()))?;
             merge_analyze(&mut merged, sr.analyze, cross_core);
 
             let payload = BitOpResp {
@@ -1408,6 +1564,8 @@ fn dispatch_inner(
         }
         MtrOp::QEnqueue => {
             let req = QEnqueueReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
+                .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
@@ -1429,6 +1587,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let mut flags = resp_flags_base;
             if out.dedup_cache_hit {
                 flags |= FLAG_DEDUP_CACHE_HIT;
@@ -1450,6 +1609,8 @@ fn dispatch_inner(
         }
         MtrOp::QLeaseJob => {
             let req = QLeaseJobReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
+                .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
@@ -1467,6 +1628,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let resp = match job_opt {
                 Some(job) => QLeaseJobResp {
                     job_id: Some(job.job_id),
@@ -1495,6 +1657,8 @@ fn dispatch_inner(
         }
         MtrOp::QAck => {
             let req = QAckReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
+                .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
@@ -1514,6 +1678,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let mut flags = resp_flags_base;
             if out.cache_skipped_pressure {
                 flags |= FLAG_CACHE_SKIPPED_PRESSURE;
@@ -1534,6 +1699,8 @@ fn dispatch_inner(
         }
         MtrOp::QNack => {
             let req = QNackReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
+                .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
@@ -1552,6 +1719,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1567,6 +1735,8 @@ fn dispatch_inner(
         }
         MtrOp::QDlqPeek => {
             let req = QDlqPeekReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_queue_route(state, req_ns, &req.queue, false, hdr.flags)
+                .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
@@ -1604,6 +1774,8 @@ fn dispatch_inner(
         }
         MtrOp::QDlqRequeue => {
             let req = QDlqRequeueReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_queue_route(state, req_ns, &req.queue, true, hdr.flags)
+                .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
@@ -1621,6 +1793,7 @@ fn dispatch_inner(
             else {
                 return Err((unexpected_resp(), owner, preview));
             };
+            replicate_if_durable(state, req_ns, owner).map_err(|e| (e, owner, preview.clone()))?;
             let payload = BoolResp {
                 ok: n > 0,
                 analyze_bytes: encode_analyze(sr.analyze),
@@ -1636,6 +1809,8 @@ fn dispatch_inner(
         }
         MtrOp::QStats => {
             let req = QStatsReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            check_queue_route(state, req_ns, &req.queue, false, hdr.flags)
+                .map_err(|e| (e, 0, req.queue.as_bytes().to_vec()))?;
             let owner = route_queue_core(req_ns, req.queue.as_bytes(), n_shards);
             let preview = req.queue.as_bytes().to_vec();
             let sr = state.shards[owner]
@@ -1674,6 +1849,184 @@ fn dispatch_inner(
                 is_error: false,
             })
         }
+        MtrOp::ClusterStatus => {
+            let resp = if let Some(cluster) = state.cluster.get() {
+                cluster.cluster_status().map_err(|e| (e, 0, Vec::new()))?
+            } else {
+                let nid = u32::from(state.config.node_id);
+                ClusterStatusResp {
+                    cluster_enabled: false,
+                    node_id: nid,
+                    raft_role: String::from("Standalone"),
+                    raft_term: 0,
+                    leader_id: Some(nid),
+                    topology_epoch: 0,
+                    nodes: vec![ClusterNodeStatus {
+                        node_id: nid,
+                        client_addr: state.config.listen_addr.clone(),
+                        peer_addr: state.config.cluster.peer_addr.clone(),
+                        core_count: state.hw.core_count as u16,
+                        alive: true,
+                    }],
+                    durable_groups: Vec::new(),
+                }
+            };
+            let payload = resp.encode().map_err(|e| (e, 0, Vec::new()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: 0,
+                key_preview: Vec::new(),
+                is_error: false,
+            })
+        }
+        MtrOp::ClusterSlots => {
+            let resp = if let Some(cluster) = state.cluster.get() {
+                cluster.cluster_slots().map_err(|e| (e, 0, Vec::new()))?
+            } else {
+                let nid = u32::from(state.config.node_id);
+                ClusterSlotsResp {
+                    topology_epoch: 0,
+                    slot_owners: vec![nid; CLUSTER_SLOTS],
+                    nodes: vec![ClusterNodeEndpoint {
+                        node_id: nid,
+                        client_addr: state.config.listen_addr.clone(),
+                        alive: true,
+                    }],
+                }
+            };
+            let payload = resp.encode().map_err(|e| (e, 0, Vec::new()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: 0,
+                key_preview: Vec::new(),
+                is_error: false,
+            })
+        }
+        MtrOp::ClusterJoin => {
+            ensure_system_ns(auth).map_err(|e| (e, 0, Vec::new()))?;
+            let req = ClusterJoinReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            let Some(cluster) = state.cluster.get() else {
+                return Err((
+                    MetatronError::InvalidArgument("cluster mode is disabled".into()),
+                    0,
+                    Vec::new(),
+                ));
+            };
+            cluster
+                .propose_and_wait(
+                    state,
+                    MetaCommand::RegisterNode {
+                        node_id: req.node_id,
+                        client_addr: req.client_addr,
+                        peer_addr: req.peer_addr,
+                        core_count: req.core_count,
+                        now_ms: epoch_millis(),
+                    },
+                )
+                .map_err(|e| (e, 0, Vec::new()))?;
+            let payload = BoolResp {
+                ok: true,
+                analyze_bytes: None,
+            }
+            .encode()
+            .map_err(|e| (e, 0, Vec::new()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: 0,
+                key_preview: Vec::new(),
+                is_error: false,
+            })
+        }
+        MtrOp::ClusterLeave => {
+            ensure_system_ns(auth).map_err(|e| (e, 0, Vec::new()))?;
+            let req = ClusterLeaveReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            let Some(cluster) = state.cluster.get() else {
+                return Err((
+                    MetatronError::InvalidArgument("cluster mode is disabled".into()),
+                    0,
+                    Vec::new(),
+                ));
+            };
+            cluster
+                .propose_and_wait(
+                    state,
+                    MetaCommand::RemoveNode {
+                        node_id: req.node_id,
+                    },
+                )
+                .map_err(|e| (e, 0, Vec::new()))?;
+            let payload = BoolResp {
+                ok: true,
+                analyze_bytes: None,
+            }
+            .encode()
+            .map_err(|e| (e, 0, Vec::new()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: 0,
+                key_preview: Vec::new(),
+                is_error: false,
+            })
+        }
+        MtrOp::ClusterPromote => {
+            ensure_system_ns(auth).map_err(|e| (e, 0, Vec::new()))?;
+            let req = ClusterPromoteReq::decode(&frame.payload).map_err(|e| (e, 0, Vec::new()))?;
+            let Some(cluster) = state.cluster.get() else {
+                return Err((
+                    MetatronError::InvalidArgument("cluster mode is disabled".into()),
+                    0,
+                    Vec::new(),
+                ));
+            };
+            cluster
+                .propose_and_wait(
+                    state,
+                    MetaCommand::PromoteDurablePrimary {
+                        ns_id: req.ns_id.0,
+                        new_primary: req.new_primary,
+                        min_epoch: req.min_epoch,
+                    },
+                )
+                .map_err(|e| (e, 0, Vec::new()))?;
+            let payload = BoolResp {
+                ok: true,
+                analyze_bytes: None,
+            }
+            .encode()
+            .map_err(|e| (e, 0, Vec::new()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: 0,
+                key_preview: Vec::new(),
+                is_error: false,
+            })
+        }
+        MtrOp::ReplStatus => {
+            let resp = if let Some(cluster) = state.cluster.get() {
+                cluster.repl_status().map_err(|e| (e, 0, Vec::new()))?
+            } else {
+                ReplStatusResp {
+                    node_id: u32::from(state.config.node_id),
+                    groups: Vec::new(),
+                }
+            };
+            let payload = resp.encode().map_err(|e| (e, 0, Vec::new()))?;
+            Ok(DispatchOutcome {
+                frame: MtrFrame::new(MtrOp::Ok, resp_flags_base, req_id, hdr.ns_id, payload),
+                owner_core: 0,
+                key_preview: Vec::new(),
+                is_error: false,
+            })
+        }
+        MtrOp::ReplHello
+        | MtrOp::ReplSnapshotChunk
+        | MtrOp::ReplAppendBatch
+        | MtrOp::ReplAck
+        | MtrOp::ReplFence => Err((
+            MetatronError::Protocol("replication frames use cluster peer transport".into()),
+            0,
+            Vec::new(),
+        )),
         MtrOp::Auth | MtrOp::Ping | MtrOp::Pong | MtrOp::Ok | MtrOp::Err => Err((
             MetatronError::Protocol(format!("unexpected client opcode: {:?}", hdr.opcode)),
             0,
@@ -1929,6 +2282,41 @@ fn resolve_s3_target(state: &ServerState, target: &str, name: &str) -> Result<(S
     Ok((s3, key))
 }
 
+fn check_key_route(
+    state: &ServerState,
+    ns_id: NsId,
+    key: &[u8],
+    is_write: bool,
+    flags: u32,
+) -> Result<()> {
+    if let Some(cluster) = state.cluster.get() {
+        let slot = route_key_slot(ns_id, key);
+        cluster.check_data_routing(ns_id, slot, is_write, (flags & FLAG_READ_REPLICA) != 0)?;
+    }
+    Ok(())
+}
+
+fn check_queue_route(
+    state: &ServerState,
+    ns_id: NsId,
+    queue: &str,
+    is_write: bool,
+    flags: u32,
+) -> Result<()> {
+    if let Some(cluster) = state.cluster.get() {
+        let slot = route_queue_slot(ns_id, queue.as_bytes());
+        cluster.check_data_routing(ns_id, slot, is_write, (flags & FLAG_READ_REPLICA) != 0)?;
+    }
+    Ok(())
+}
+
+fn replicate_if_durable(state: &ServerState, ns_id: NsId, owner_core: usize) -> Result<()> {
+    if let Some(cluster) = state.cluster.get() {
+        cluster.replicate_durable_write(state, ns_id, owner_core)?;
+    }
+    Ok(())
+}
+
 fn ensure_system_ns(auth: &AuthSession) -> Result<()> {
     if auth.ns_id != SYSTEM_NS_ID {
         return Err(MetatronError::PermissionDenied(
@@ -1969,9 +2357,20 @@ fn required_perm_for_op(op: MtrOp) -> Result<PermMask> {
         | MtrOp::NsList
         | MtrOp::UserGrant
         | MtrOp::UserRevoke
-        | MtrOp::SlowLog => Ok(PermMask::ADMIN),
+        | MtrOp::SlowLog
+        | MtrOp::ClusterJoin
+        | MtrOp::ClusterLeave
+        | MtrOp::ClusterPromote
+        | MtrOp::ReplHello
+        | MtrOp::ReplSnapshotChunk
+        | MtrOp::ReplAppendBatch
+        | MtrOp::ReplAck
+        | MtrOp::ReplFence => Ok(PermMask::ADMIN),
         MtrOp::BackupRun | MtrOp::RestoreRun => Ok(PermMask::BACKUP),
         MtrOp::NsStats
+        | MtrOp::ClusterStatus
+        | MtrOp::ClusterSlots
+        | MtrOp::ReplStatus
         | MtrOp::Get
         | MtrOp::MGet
         | MtrOp::Ttl

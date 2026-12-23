@@ -124,3 +124,34 @@ fn seal_roundtrip_and_tamper() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn replicated_user_sync() {
+    let dir1 = temp_dir("repl1");
+    let dir2 = temp_dir("repl2");
+    let mut leader = IdentityStore::open_or_init(&dir1, "root-pw").unwrap();
+    let mut follower = IdentityStore::open_or_init(&dir2, "root-pw").unwrap();
+
+    let (salt, hash) = IdentityStore::hash_password_parts("shared-secret").unwrap();
+    leader
+        .apply_replicated_grant("carol", Some(salt), Some(hash), NsId(9), PermMask::READ)
+        .unwrap();
+    follower
+        .apply_replicated_grant("carol", Some(salt), Some(hash), NsId(9), PermMask::READ)
+        .unwrap();
+
+    assert!(
+        follower
+            .authenticate(NsId(9), "carol", "shared-secret")
+            .is_ok()
+    );
+    follower.apply_replicated_revoke("carol", NsId(9)).unwrap();
+    assert!(
+        follower
+            .authenticate(NsId(9), "carol", "shared-secret")
+            .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir1);
+    let _ = fs::remove_dir_all(&dir2);
+}

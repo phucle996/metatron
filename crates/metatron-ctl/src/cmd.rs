@@ -3,18 +3,19 @@ use std::str::FromStr;
 
 use metatron_core::{
     BitOpKind, FLAG_ANALYZE, FLAG_PERF, JobId, JobPriority, MetatronError, MtrOp, NamespaceMode,
-    NamespaceSpec, NsId, PermMask, Result,
+    NamespaceSpec, NsId, PermMask, ReplicationMode, Result,
 };
 use metatron_observability::{ANALYZE_REPORT_WIRE_LEN, AnalyzeReport, SlowQueryEntry};
 use metatron_wire::{
     BackupRunReq, BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp, BitOpReq,
-    BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, CtlFrame, CtlOp,
+    BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ClusterJoinReq,
+    ClusterLeaveReq, ClusterPromoteReq, ClusterSlotsResp, ClusterStatusResp, CtlFrame, CtlOp,
     HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq,
     LeaseRenewReq, LeaseResp, MtrFrame, NsCreateReq, NsDropReq, NsListResp, NsStatsResp, QAckReq,
     QAckResp, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq,
-    QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq, RateLimitResp, RestoreRunReq,
-    SetReq, TouchReq, TtlResp, UserGrantReq, UserRevokeReq, ValueResp, WirePayload, ZAddReq,
-    ZRangeReq, ZRangeResp, ZRemReq,
+    QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq, RateLimitResp, ReplStatusResp,
+    RestoreRunReq, SetReq, TouchReq, TtlResp, UserGrantReq, UserRevokeReq, ValueResp, WirePayload,
+    ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
 };
 
 use crate::client::{CtlClient, MtrClient};
@@ -42,8 +43,10 @@ Commands:
   ping
   status
   slowlog
-  ns create <id> <name> --mode <ephemeral|durable> --ram-mb <u64> --default-ttl-ms <u64>
+  ns create <id> <name> --mode <ephemeral|durable> --ram-mb <u64> --default-ttl-ms <u64> [--repl-mode <none|async|semisync>] [--rf <u8>]
   ns drop <id> | ns list | ns stats
+  cluster status | cluster slots | cluster join <node_id> <client_addr> <peer_addr> [--cores <u16>]
+  cluster leave <node_id> | cluster promote <ns_id> <new_primary> [--min-epoch <u64>] | repl status
   user grant <username> --ns <id> --perms <READ,WRITE,...> [--password <pw>]
   user revoke <username> --ns <id>
   kv get <key> | kv set <key> <val> [--ttl-ms <u64>] [--pinned] | kv del <key>
@@ -121,6 +124,12 @@ pub enum Command {
     QStats(QStatsReq),
     BackupRun(BackupRunReq),
     BackupRestore(RestoreRunReq),
+    ClusterStatus,
+    ClusterSlots,
+    ClusterJoin(ClusterJoinReq),
+    ClusterLeave(ClusterLeaveReq),
+    ClusterPromote(ClusterPromoteReq),
+    ReplStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +229,24 @@ impl CliArgs {
             Command::QStats(req) => mtr_req(MtrOp::QStats, flags, req),
             Command::BackupRun(req) => mtr_req(MtrOp::BackupRun, flags, req),
             Command::BackupRestore(req) => mtr_req(MtrOp::RestoreRun, flags, req),
+            Command::ClusterStatus => Ok(WireRequest::Mtr {
+                op: MtrOp::ClusterStatus,
+                flags,
+                payload: Vec::new(),
+            }),
+            Command::ClusterSlots => Ok(WireRequest::Mtr {
+                op: MtrOp::ClusterSlots,
+                flags,
+                payload: Vec::new(),
+            }),
+            Command::ClusterJoin(req) => mtr_req(MtrOp::ClusterJoin, flags, req),
+            Command::ClusterLeave(req) => mtr_req(MtrOp::ClusterLeave, flags, req),
+            Command::ClusterPromote(req) => mtr_req(MtrOp::ClusterPromote, flags, req),
+            Command::ReplStatus => Ok(WireRequest::Mtr {
+                op: MtrOp::ReplStatus,
+                flags,
+                payload: Vec::new(),
+            }),
         }
     }
 }
@@ -299,6 +326,8 @@ where
         "bit" => parse_bit(&mut cur, &mut analyze, &mut perf)?,
         "q" => parse_queue(&mut cur, &mut analyze, &mut perf)?,
         "backup" => parse_backup(&mut cur, &mut analyze, &mut perf)?,
+        "cluster" => parse_cluster(&mut cur, &mut analyze, &mut perf)?,
+        "repl" => parse_repl(&mut cur, &mut analyze, &mut perf)?,
         other => {
             return Err(MetatronError::InvalidArgument(format!(
                 "unknown command: {other}"
@@ -376,7 +405,70 @@ pub fn format_mtr_response(cmd: &Command, frame: &MtrFrame) -> Result<String> {
         | Command::UserGrant(_)
         | Command::UserRevoke(_)
         | Command::BackupRun(_)
-        | Command::BackupRestore(_) => format_ok_or_bool(&frame.payload),
+        | Command::BackupRestore(_)
+        | Command::ClusterJoin(_)
+        | Command::ClusterLeave(_)
+        | Command::ClusterPromote(_) => format_ok_or_bool(&frame.payload),
+        Command::ClusterStatus => {
+            let resp = ClusterStatusResp::decode(&frame.payload)?;
+            let mut out = String::new();
+            let _ = write!(
+                out,
+                "cluster_enabled={} node_id={} role={} term={} leader={:?} topology_epoch={} nodes={} durable_groups={}",
+                resp.cluster_enabled,
+                resp.node_id,
+                resp.raft_role,
+                resp.raft_term,
+                resp.leader_id,
+                resp.topology_epoch,
+                resp.nodes.len(),
+                resp.durable_groups.len()
+            );
+            for n in &resp.nodes {
+                let _ = write!(
+                    out,
+                    "\nnode={} client={} peer={} cores={} alive={}",
+                    n.node_id, n.client_addr, n.peer_addr, n.core_count, n.alive
+                );
+            }
+            for g in &resp.durable_groups {
+                let _ = write!(
+                    out,
+                    "\ndurable_ns={} epoch={} primary={} replicas={:?} mode={:?} rf={}",
+                    g.ns_id.0,
+                    g.term_epoch,
+                    g.primary_node,
+                    g.replica_nodes,
+                    g.replication_mode,
+                    g.replication_factor
+                );
+            }
+            Ok(out)
+        }
+        Command::ClusterSlots => {
+            let resp = ClusterSlotsResp::decode(&frame.payload)?;
+            Ok(format!(
+                "topology_epoch={} slots={} nodes={}",
+                resp.topology_epoch,
+                resp.slot_owners.len(),
+                resp.nodes.len()
+            ))
+        }
+        Command::ReplStatus => {
+            let resp = ReplStatusResp::decode(&frame.payload)?;
+            if resp.groups.is_empty() {
+                return Ok(format!("node={} durable_groups=0", resp.node_id));
+            }
+            let mut out = format!("node={} durable_groups={}", resp.node_id, resp.groups.len());
+            for g in &resp.groups {
+                let _ = write!(
+                    out,
+                    "\nns={} epoch={} role={} primary={} local_lsn={} peers={:?}",
+                    g.ns_id.0, g.term_epoch, g.role, g.primary_node, g.local_lsn, g.peer_lsns
+                );
+            }
+            Ok(out)
+        }
         Command::KvGet(_) | Command::HashGet(_) => {
             let resp = ValueResp::decode(&frame.payload)?;
             let mut out = match resp.value {
@@ -712,6 +804,8 @@ fn parse_ns(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -> Res
             let mut mode = None;
             let mut ram_mb = None;
             let mut default_ttl_ms = None;
+            let mut replication_mode = ReplicationMode::None;
+            let mut replication_factor = 1u8;
 
             while let Some(arg) = cur.peek() {
                 let (flag, inline) = split_flag(arg);
@@ -743,6 +837,23 @@ fn parse_ns(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -> Res
                             "--default-ttl-ms",
                         )?);
                     }
+                    "--repl-mode" => {
+                        let raw = cur.take_flag("--repl-mode", inline)?;
+                        replication_mode = match raw.to_ascii_lowercase().as_str() {
+                            "none" => ReplicationMode::None,
+                            "async" => ReplicationMode::Async,
+                            "semisync" => ReplicationMode::SemiSync,
+                            _ => {
+                                return Err(MetatronError::InvalidArgument(format!(
+                                    "invalid --repl-mode '{raw}' (expected none|async|semisync)"
+                                )));
+                            }
+                        };
+                    }
+                    "--rf" => {
+                        replication_factor =
+                            parse_num::<u8>(&cur.take_flag("--rf", inline)?, "--rf")?.max(1);
+                    }
                     _ => {
                         return Err(MetatronError::InvalidArgument(format!(
                             "unexpected argument for ns create: {arg}"
@@ -771,7 +882,11 @@ fn parse_ns(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -> Res
                 default_ttl_ms,
             };
             spec.validate()?;
-            Ok(Command::NsCreate(NsCreateReq { spec }))
+            Ok(Command::NsCreate(NsCreateReq {
+                spec,
+                replication_mode,
+                replication_factor,
+            }))
         }
         "drop" => {
             let id = parse_num::<u32>(&cur.next_required("id")?, "id")?;
@@ -1683,6 +1798,99 @@ fn parse_backup(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) ->
         }
         other => Err(MetatronError::InvalidArgument(format!(
             "unknown backup subcommand: {other}"
+        ))),
+    }
+}
+
+fn parse_cluster(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -> Result<Command> {
+    let sub = cur.next_required("cluster subcommand")?;
+    match sub.as_str() {
+        "status" => {
+            parse_trailing_probe_flags(cur, analyze, perf)?;
+            Ok(Command::ClusterStatus)
+        }
+        "slots" => {
+            parse_trailing_probe_flags(cur, analyze, perf)?;
+            Ok(Command::ClusterSlots)
+        }
+        "join" => {
+            let node_id = parse_num::<u32>(&cur.next_required("node_id")?, "node_id")?;
+            let client_addr = cur.next_required("client_addr")?;
+            let peer_addr = cur.next_required("peer_addr")?;
+            let mut core_count = 1u16;
+            while let Some(arg) = cur.peek() {
+                let (flag, inline) = split_flag(arg);
+                if try_probe_flag(cur, flag, inline, analyze, perf)? {
+                    continue;
+                }
+                match flag {
+                    "--cores" => {
+                        core_count =
+                            parse_num::<u16>(&cur.take_flag("--cores", inline)?, "--cores")?;
+                    }
+                    _ => {
+                        return Err(MetatronError::InvalidArgument(format!(
+                            "unexpected argument for cluster join: {arg}"
+                        )));
+                    }
+                }
+            }
+            Ok(Command::ClusterJoin(ClusterJoinReq {
+                node_id,
+                client_addr,
+                peer_addr,
+                core_count,
+            }))
+        }
+        "leave" => {
+            let node_id = parse_num::<u32>(&cur.next_required("node_id")?, "node_id")?;
+            parse_trailing_probe_flags(cur, analyze, perf)?;
+            Ok(Command::ClusterLeave(ClusterLeaveReq { node_id }))
+        }
+        "promote" => {
+            let ns_id = NsId(parse_num::<u32>(&cur.next_required("ns_id")?, "ns_id")?);
+            let new_primary = parse_num::<u32>(&cur.next_required("new_primary")?, "new_primary")?;
+            let mut min_epoch = 0u64;
+            while let Some(arg) = cur.peek() {
+                let (flag, inline) = split_flag(arg);
+                if try_probe_flag(cur, flag, inline, analyze, perf)? {
+                    continue;
+                }
+                match flag {
+                    "--min-epoch" => {
+                        min_epoch = parse_num::<u64>(
+                            &cur.take_flag("--min-epoch", inline)?,
+                            "--min-epoch",
+                        )?;
+                    }
+                    _ => {
+                        return Err(MetatronError::InvalidArgument(format!(
+                            "unexpected argument for cluster promote: {arg}"
+                        )));
+                    }
+                }
+            }
+            Ok(Command::ClusterPromote(ClusterPromoteReq {
+                ns_id,
+                new_primary,
+                min_epoch,
+            }))
+        }
+        other => Err(MetatronError::InvalidArgument(format!(
+            "unknown cluster subcommand: {other}"
+        ))),
+    }
+}
+
+fn parse_repl(cur: &mut ArgCursor<'_>, analyze: &mut bool, perf: &mut bool) -> Result<Command> {
+    let sub = cur.next_required("repl subcommand")?;
+    match sub.as_str() {
+        "status" => {
+            parse_trailing_probe_flags(cur, analyze, perf)?;
+            Ok(Command::ReplStatus)
+        }
+        other => Err(MetatronError::InvalidArgument(format!(
+            "unknown repl subcommand: {other}"
         ))),
     }
 }

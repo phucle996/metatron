@@ -4,8 +4,8 @@ use metatron_core::{MetatronError, NsId};
 
 use crate::pressure::{MemoryPressureMonitor, parse_cgroup_v2, parse_proc_meminfo};
 use crate::slab::{
-    LARGE_CLASS, MAX_LARGE_ALLOC, SIZE_CLASSES, SLAB_PAGE_SIZE, SlabArena, SlabHandle,
-    size_class_for,
+    LARGE_CLASS, MAX_LARGE_ALLOC, NUM_SIZE_CLASSES, SIZE_CLASSES, SLAB_PAGE_SIZE, SlabArena,
+    SlabHandle, size_class_for,
 };
 use crate::table::{
     CTRL_DELETED, CTRL_EMPTY, ShardTable, TableSlot, match_group_empty_or_deleted, match_group_h2,
@@ -32,7 +32,13 @@ fn slab_alloc_get_mut_free_aba_reclaim() {
     assert_eq!(size_class_for(0), Some(0));
     assert_eq!(size_class_for(32), Some(0));
     assert_eq!(size_class_for(33), Some(1));
-    assert_eq!(size_class_for(SLAB_PAGE_SIZE), Some(11));
+    assert_eq!(size_class_for(75), Some(2)); // 96B intermediate class
+    assert_eq!(size_class_for(160), Some(4)); // 192B intermediate class
+    assert_eq!(size_class_for(320), Some(6)); // 384B intermediate class
+    assert_eq!(
+        size_class_for(SLAB_PAGE_SIZE),
+        Some((NUM_SIZE_CLASSES - 1) as u8)
+    );
     assert_eq!(size_class_for(SLAB_PAGE_SIZE + 1), Some(LARGE_CLASS));
     assert_eq!(size_class_for(MAX_LARGE_ALLOC), Some(LARGE_CLASS));
     assert_eq!(size_class_for(MAX_LARGE_ALLOC + 1), None);

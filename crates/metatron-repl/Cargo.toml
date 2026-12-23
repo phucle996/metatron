@@ -1,0 +1,17 @@
+[package]
+name = "metatron-repl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+metatron-core = { workspace = true }
+metatron-wal = { workspace = true }
+metatron-engine = { workspace = true }
+metatron-backup = { workspace = true }
+serde = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+metatron-mem = { workspace = true }
+metatron-observability = { workspace = true }

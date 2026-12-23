@@ -1406,3 +1406,381 @@ fn bitmask_oracle_ttl_wal_and_backup_parity() {
     bak_shard.import_snapshot(&restored).unwrap();
     assert_eq!(SimHarness::canonical_snapshot(&bak_shard, None), canonical);
 }
+
+#[test]
+fn cluster_raft_partition_rbac_and_durable_failover() {
+    use metatron_core::{
+        BitOpKind, CLUSTER_SLOTS, PermMask, ReplicationMode, decode_fencing_epoch,
+    };
+    use metatron_engine::BitMaskParams;
+    use metatron_raft::{
+        ClusterMetadataState, MetaCommand, RaftAction, RaftConfig, RaftNode, RaftRole,
+    };
+    use metatron_repl::{
+        PrimaryShardRepl, ReplFenceMsg, ReplPlan, ReplicaShardRepl, build_durable_snapshot,
+    };
+
+    let mut rng = SimRng::new(0xC105_7E21);
+    let ids = [1u32, 2, 3];
+    let mut nodes: BTreeMap<u32, RaftNode> = ids
+        .iter()
+        .map(|&id| {
+            let peers: Vec<u32> = ids.iter().copied().filter(|&p| p != id).collect();
+            (
+                id,
+                RaftNode::new(RaftConfig {
+                    node_id: id,
+                    peers,
+                    election_timeout_min_ms: 150,
+                    election_timeout_max_ms: 300,
+                    heartbeat_interval_ms: 40,
+                }),
+            )
+        })
+        .collect();
+    let mut states: BTreeMap<u32, ClusterMetadataState> = ids
+        .iter()
+        .map(|&id| (id, ClusterMetadataState::new()))
+        .collect();
+
+    let mut partitioned_node: Option<u32> = None;
+    let mut drop_pct: usize = 10;
+
+    let pump = |nodes: &mut BTreeMap<u32, RaftNode>,
+                states: &mut BTreeMap<u32, ClusterMetadataState>,
+                rng: &mut SimRng,
+                partitioned: Option<u32>,
+                drop_pct: usize,
+                ticks: usize| {
+        let mut queue: VecDeque<(u32, u32, metatron_raft::RaftMsg)> = VecDeque::new();
+        for _ in 0..ticks {
+            for &id in &ids {
+                let acts = nodes.get_mut(&id).unwrap().tick(20);
+                for act in acts {
+                    match act {
+                        RaftAction::Send { to, msg } => queue.push_back((id, to, msg)),
+                        RaftAction::Apply { entry } => {
+                            let _ = states.get_mut(&id).unwrap().apply(&entry.command);
+                        }
+                        RaftAction::InstallSnapshot { snapshot } => {
+                            if let Ok(st) =
+                                serde_json::from_slice::<ClusterMetadataState>(&snapshot.data)
+                            {
+                                states.insert(id, st);
+                            }
+                        }
+                        RaftAction::BecameLeader { .. } | RaftAction::Persist => {}
+                    }
+                }
+            }
+            while let Some((from, to, msg)) = queue.pop_front() {
+                if partitioned == Some(from) || partitioned == Some(to) {
+                    continue;
+                }
+                if drop_pct > 0 && rng.gen_bool(drop_pct as u8) {
+                    continue;
+                }
+                let acts = nodes.get_mut(&to).unwrap().step(msg);
+                for act in acts {
+                    match act {
+                        RaftAction::Send { to: next_to, msg } => {
+                            queue.push_back((to, next_to, msg));
+                        }
+                        RaftAction::Apply { entry } => {
+                            let _ = states.get_mut(&to).unwrap().apply(&entry.command);
+                        }
+                        RaftAction::InstallSnapshot { snapshot } => {
+                            if let Ok(st) =
+                                serde_json::from_slice::<ClusterMetadataState>(&snapshot.data)
+                            {
+                                states.insert(to, st);
+                            }
+                        }
+                        RaftAction::BecameLeader { .. } | RaftAction::Persist => {}
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. Elect initial leader under 10% packet drop
+    pump(
+        &mut nodes,
+        &mut states,
+        &mut rng,
+        partitioned_node,
+        drop_pct,
+        80,
+    );
+    let leader_id = ids
+        .iter()
+        .copied()
+        .find(|id| nodes[id].role() == RaftRole::Leader)
+        .expect("leader elected");
+
+    // 2. Register 3 nodes, central RBAC user, Ephemeral cache ns (RF=1 enforced), Durable ns (RF=2 SemiSync)
+    let cmds = vec![
+        MetaCommand::RegisterNode {
+            node_id: 1,
+            client_addr: "10.0.0.1:7420".into(),
+            peer_addr: "10.0.0.1:7520".into(),
+            core_count: 4,
+            now_ms: 1000,
+        },
+        MetaCommand::RegisterNode {
+            node_id: 2,
+            client_addr: "10.0.0.2:7420".into(),
+            peer_addr: "10.0.0.2:7520".into(),
+            core_count: 4,
+            now_ms: 1000,
+        },
+        MetaCommand::RegisterNode {
+            node_id: 3,
+            client_addr: "10.0.0.3:7420".into(),
+            peer_addr: "10.0.0.3:7520".into(),
+            core_count: 4,
+            now_ms: 1000,
+        },
+        MetaCommand::CreateNamespace {
+            spec: SimHarness::make_ns(20, NamespaceMode::Ephemeral, 8 * 1024 * 1024, 60_000),
+            replication_mode: ReplicationMode::SemiSync,
+            replication_factor: 3,
+        },
+        MetaCommand::CreateNamespace {
+            spec: SimHarness::make_ns(21, NamespaceMode::Durable, 8 * 1024 * 1024, 60_000),
+            replication_mode: ReplicationMode::SemiSync,
+            replication_factor: 2,
+        },
+        MetaCommand::UpsertUserGrant {
+            username: "central_app".into(),
+            password_salt: Some(vec![7u8; 16]),
+            password_hash: Some(vec![9u8; 32]),
+            ns_id: 21,
+            perms: PermMask::READ.union(PermMask::WRITE).union(PermMask::QUEUE),
+        },
+    ];
+    for cmd in cmds {
+        let (_, acts) = nodes.get_mut(&leader_id).unwrap().propose(cmd).unwrap();
+        for act in acts {
+            if let RaftAction::Apply { entry } = act {
+                let _ = states.get_mut(&leader_id).unwrap().apply(&entry.command);
+            }
+        }
+    }
+    drop_pct = 0;
+    pump(
+        &mut nodes,
+        &mut states,
+        &mut rng,
+        partitioned_node,
+        drop_pct,
+        40,
+    );
+
+    for &id in &ids {
+        assert_eq!(states[&id], states[&leader_id]);
+        assert!(states[&id].users.contains_key("central_app"));
+        assert_eq!(states[&id].namespaces[&20].replication_factor, 1);
+        assert_eq!(
+            states[&id].namespaces[&20].replication_mode,
+            ReplicationMode::None
+        );
+        assert_eq!(states[&id].namespaces[&21].replication_factor, 2);
+        assert_eq!(states[&id].slot_owners.len(), CLUSTER_SLOTS);
+    }
+
+    // 3. Partition old leader -> majority elects new leader & reassigns Ephemeral slots + fails over Durable group
+    let orig_group = states[&leader_id].durable_groups[&21].clone();
+    let old_primary = orig_group.primary_node;
+    partitioned_node = Some(old_primary);
+    pump(&mut nodes, &mut states, &mut rng, partitioned_node, 0, 80);
+
+    let majority_leader = ids
+        .iter()
+        .copied()
+        .find(|&id| id != old_primary && nodes[&id].role() == RaftRole::Leader)
+        .expect("majority elects leader");
+
+    let _ = nodes
+        .get_mut(&majority_leader)
+        .unwrap()
+        .propose(MetaCommand::MarkNodeAlive {
+            node_id: old_primary,
+            alive: false,
+            now_ms: 5000,
+        })
+        .unwrap();
+    pump(&mut nodes, &mut states, &mut rng, partitioned_node, 0, 40);
+
+    let after_failover = &states[&majority_leader];
+    assert!(
+        after_failover
+            .slot_owners
+            .iter()
+            .all(|&o| o != old_primary && o != 0)
+    );
+    let new_group = &after_failover.durable_groups[&21];
+    assert_ne!(new_group.primary_node, old_primary);
+    assert!(new_group.term_epoch > orig_group.term_epoch);
+
+    // 4. Verify Durable replication engine: snapshot + delta + SemiSync + ReplFence + monotonic fencing epoch
+    let ns_durable = NsId(21);
+    let ns_cache = NsId(20);
+    let mut prim_shard = SimHarness::new_shard(16 * 1024 * 1024, 10_000, None);
+    let mut rep_shard = SimHarness::new_shard(16 * 1024 * 1024, 10_000, None);
+    prim_shard.set_fencing_epoch(orig_group.term_epoch);
+    prim_shard.set_wal_capture(true);
+    prim_shard
+        .register_namespace(SimHarness::make_ns(
+            20,
+            NamespaceMode::Ephemeral,
+            4 * 1024 * 1024,
+            60_000,
+        ))
+        .unwrap();
+    prim_shard
+        .register_namespace(SimHarness::make_ns(
+            21,
+            NamespaceMode::Durable,
+            4 * 1024 * 1024,
+            60_000,
+        ))
+        .unwrap();
+    rep_shard
+        .register_namespace(SimHarness::make_ns(
+            21,
+            NamespaceMode::Durable,
+            4 * 1024 * 1024,
+            60_000,
+        ))
+        .unwrap();
+
+    let mut p = NoopProbe;
+    prim_shard
+        .set(
+            ns_cache,
+            b"ephemeral_only",
+            b"must_not_replicate",
+            60_000,
+            false,
+            &mut p,
+        )
+        .unwrap();
+    prim_shard
+        .set(ns_durable, b"order:1", b"confirmed", 60_000, false, &mut p)
+        .unwrap();
+    let lease_before = prim_shard
+        .lease_acquire(ns_durable, b"lock:order", b"worker-a", 60_000, &mut p)
+        .unwrap();
+    assert!(lease_before.acquired);
+    assert_eq!(decode_fencing_epoch(lease_before.fencing_token), 1);
+
+    let mut prim_repl = PrimaryShardRepl::new(0, orig_group.term_epoch, 1024 * 1024);
+    let mut rep_repl = ReplicaShardRepl::new(new_group.primary_node, 0);
+    for rec in prim_shard.drain_captured_wal() {
+        prim_repl.record_wal(rec).unwrap();
+    }
+
+    let snap_chunks = build_durable_snapshot(
+        &prim_shard,
+        orig_group.term_epoch,
+        prim_repl.latest_lsn(),
+        None,
+        &BackupChunkConfig::default(),
+    )
+    .unwrap();
+    let mut ack = None;
+    for chunk in &snap_chunks {
+        if let Some(a) = rep_repl
+            .apply_snapshot_chunk(&mut rep_shard, chunk)
+            .unwrap()
+        {
+            ack = Some(a);
+        }
+    }
+    prim_repl.handle_ack(ack.unwrap()).unwrap();
+
+    // Incremental delta: Bitmask + WorkQueue
+    prim_shard
+        .bit_mask(
+            ns_durable,
+            b"flags",
+            BitMaskParams {
+                byte_offset: 0,
+                op: BitOpKind::Or,
+                mask: &[0xAA, 0x55],
+                opts: WriteOpts {
+                    ttl_ms: 60_000,
+                    pinned: false,
+                },
+            },
+            &mut p,
+        )
+        .unwrap();
+    prim_shard
+        .q_enqueue(
+            QEnqueueReq {
+                ns_id: ns_durable,
+                queue: "jobs",
+                dedup_key: Some(b"dk-1"),
+                priority: JobPriority::High,
+                delay_ms: 0,
+                max_retries: 3,
+                payload: b"run-task",
+            },
+            &mut p,
+        )
+        .unwrap();
+
+    for rec in prim_shard.drain_captured_wal() {
+        prim_repl.record_wal(rec).unwrap();
+    }
+    let ReplPlan::SendDelta(batch) = prim_repl.poll_delta(new_group.primary_node, 64).unwrap()
+    else {
+        panic!("expected delta batch");
+    };
+    let delta_ack = rep_repl.apply_append_batch(&mut rep_shard, &batch).unwrap();
+    prim_repl.handle_ack(delta_ack).unwrap();
+    assert!(prim_repl.is_semisync_satisfied(prim_repl.latest_lsn(), 1));
+
+    // Verify Ephemeral key was NEVER replicated, while Durable state has exact parity
+    assert!(rep_shard.get(ns_cache, b"ephemeral_only", &mut p).is_err());
+    assert_eq!(
+        rep_shard
+            .get(ns_durable, b"order:1", &mut p)
+            .unwrap()
+            .as_deref(),
+        Some(b"confirmed".as_slice())
+    );
+    assert_eq!(
+        rep_shard
+            .bit_count(ns_durable, b"flags", 0, -1, &mut p)
+            .unwrap(),
+        8
+    );
+
+    // Fence old primary & promote replica with higher term_epoch
+    assert!(prim_repl.fence(ReplFenceMsg {
+        new_epoch: new_group.term_epoch,
+        new_primary_node_id: new_group.primary_node,
+    }));
+    assert!(matches!(
+        prim_repl.ensure_writable(),
+        Err(MetatronError::NotLeader { .. })
+    ));
+
+    let mut promoted_repl = PrimaryShardRepl::new(0, orig_group.term_epoch, 1024 * 1024);
+    promoted_repl
+        .promote(new_group.term_epoch, &mut rep_shard)
+        .unwrap();
+    let job_after = rep_shard
+        .q_lease_job(ns_durable, "jobs", 30_000, &mut p)
+        .unwrap()
+        .expect("replicated job leased");
+    assert_eq!(job_after.payload, b"run-task");
+    assert!(job_after.fencing_token > lease_before.fencing_token);
+    assert_eq!(
+        decode_fencing_epoch(job_after.fencing_token),
+        new_group.term_epoch
+    );
+}

@@ -9,6 +9,8 @@ extern "C" {
 #endif
 
 #define MTR_OK 0
+#define MTR_ERR_MOVED (-301)
+#define MTR_ERR_NOT_LEADER (-307)
 #define MTR_ERR_INVALID_ARG (-400)
 #define MTR_ERR_AUTH_FAILED (-401)
 #define MTR_ERR_PERMISSION_DENIED (-403)

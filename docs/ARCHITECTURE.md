@@ -24,9 +24,9 @@ System/cgroup RAM is partitioned into three distinct budgets:
 
 ### Flat Data Structures
 - **`ShardTable`**: Open-addressing 16-slot control groups probed via SSE2 `_mm_cmpeq_epi8` + `_mm_movemask_epi8`. Each `TableSlot` is `24` bytes (`ns_id`, `tag_flags`, `key_len`, packed 64-bit `SlabHandle` with 16-bit ABA generation, and `expire_ms`). Incremental resizing migrates 4 groups per write when load exceeds `87.5%`.
-- **`SlabArena`**: 12 size classes (`32B..64KiB`) on `64KiB` `mmap` pages with a 2-level `u64` free-bitmap (`tzcnt`). Keys and values are co-located contiguously inside a single slot. Empty pages are reclaimed via `madvise(MADV_DONTNEED)`.
+- **`SlabArena`**: 15 size classes (`32B, 64B, 96B, 128B, 192B, 256B, 384B, 512B..64KiB`) on `64KiB` `mmap` pages with a 2-level `u64` free-bitmap (`tzcnt`). Keys and values are co-located contiguously inside a single slot. Empty pages are reclaimed via `madvise(MADV_DONTNEED)`.
 - **`HierarchicalTimingWheel`**: 5 power-of-2 levels at `1 ms` base tick (`8+6+6+6+6 = 32` bits = 512 slots covering `49.71` days + overflow bucket). Uses `CoreClock` with division-free reciprocal `ns -> ms` conversion.
-- **Flat Bitmask / Bitmap (`EntryKind::Bitmap`)**: Contiguous little-endian bit arrays stored directly inside `SlabArena` (up to `4_000_000` bytes / `32_000_000` bits per key, bounded against accidental OOM). Supports `BIT_SET`, `BIT_GET`, `BIT_COUNT` (word-wise `u64::count_ones` / `POPCNT`), `BIT_POS` (`u64::trailing_zeros` / `TZCNT`), atomic single-key `BIT_MASK` (`AND`/`OR`/`XOR`/`NOT`/`ANDNOT` with in-place mutation when within current slab length), and multi-core fan-out `BIT_OP` returning both `byte_len` and `popcount`.
+- **Flat Bitmask / Bitmap (`EntryKind::Bitmap`)**: Contiguous little-endian bit arrays stored directly inside `SlabArena` (up to `4_000_000` bytes / `32_000_000` bits per key, bounded against accidental OOM). Supports `BIT_SET`, `BIT_GET`, `BIT_COUNT` (3-tier runtime SIMD dispatch: AVX-512 `vpopcntq` → 4× unrolled `POPCNT` → SWAR), `BIT_POS` (`u64::trailing_zeros` / `TZCNT`), atomic single-key `BIT_MASK` (`AND`/`OR`/`XOR`/`NOT`/`ANDNOT` with runtime AVX2 vectorization and in-place mutation), and multi-core fan-out `BIT_OP` (in-place overwrite on matching byte length, returning both `byte_len` and `popcount`).
 
 ## 3. Work Queue & Cache Synergy
 
@@ -47,3 +47,15 @@ Synergy flow:
 - **Backup (`metatron-backup`)**: Zero-`fork()` per-core epoch snapshot export staged in bounded per-core RAM chunk buffers with timeout, compressed via `zstd`, assembled into a single `MTRB` binary archive (local or S3-compatible AWS SigV4).
 - **Identity & Wire**: Strict zero-fallback per-`ns_id` authentication (`PBKDF2-HMAC-SHA256`), `vseal:v1:` ChaCha20-Poly1305 secret sealing, `MTR1` 32B LE frames (4 MiB chunk cap, 2-way chunked streaming), and `MCTL` UDS admin protocol.
 - **Observability**: Per-core 64B-aligned SPSC log ring (`stdout`/`stderr`), 16-bucket `lzcnt` latency histogram with optional HTTP `/metrics`, bounded `SlowQueryRing`, and zero-cost static-dispatch `OpProbe` (`NoopProbe` on hot path; `ActiveOpProbe` + Linux `SYS_perf_event_open` PMU with `getrusage` fallback gated by `PermMask::ANALYZE` and `PermMask::PERF`).
+
+## 5. Centralized Control Plane & Optional Durable Replication
+
+When `[cluster] enabled = true` is configured in `metatron.toml`, `metatrond` runs a two-plane cluster architecture designed for **centralized user/RBAC & namespace governance** with zero Raft overhead on the data hot path:
+
+1. **Control Plane (`metatron-raft` on `ns_0`):**
+   - Self-contained Sans-I/O Raft consensus persisted atomically (`0600` + CRC32C) in `ns/0000/raft_state.bin` — no external etcd/Consul dependency.
+   - Replicates **Users & RBAC (`PBKDF2-HMAC-SHA256` hashes + per-`ns_id` `PermMask`)**, **Namespace Catalog**, **Node Liveness**, a **1024-slot `Ephemeral` SlotMap**, and **`Durable` group `term_epoch` / primary assignments**.
+   - Metadata mutations (`NS_CREATE`, `NS_DROP`, `USER_GRANT`, `USER_REVOKE`, `CLUSTER_JOIN`, `CLUSTER_LEAVE`, `CLUSTER_PROMOTE`) sent to followers return `307 NotLeader` with a leader hint.
+2. **Data Plane (`metatron-repl`):**
+   - **`NamespaceMode::Ephemeral` (Cache):** Strictly `RF = 1`, `ReplicationMode::None`, zero WAL, zero Backup, zero Replication. Requests hitting a non-owner node return `301 Moved` with `(topology_epoch, slot, target)`. On node failure, Metadata Raft reassigns its slots to live nodes immediately.
+   - **`NamespaceMode::Durable` (Work Queue / Leases / Critical State):** Optional `RF = 2..3` (`Async` or `SemiSync`) primary-replica replication via `ReplBacklogRing` and zero-`fork()` `zstd` snapshot/delta streaming. Replicas serve reads only when `FLAG_READ_REPLICA` is set. Failover/promotion bumps `term_epoch`, broadcasts `ReplFence` to fence the old primary, and encodes `fencing_token = (term_epoch << 40) | local_seq` to guarantee strict monotonicity across node failovers.

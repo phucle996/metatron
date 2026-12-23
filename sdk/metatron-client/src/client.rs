@@ -5,17 +5,17 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::payload::{
     AuthReq, AuthResp, BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp, BitOpReq,
-    BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ErrResp, HDelReq,
-    HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq,
-    LeaseResp, MGetReq, MGetResp, MSetReq, QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp,
-    QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq,
-    QStatsResp, RateLimitReq, RateLimitResp, SetReq, TouchReq, TtlResp, ValueResp, WirePayload,
-    ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
+    BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ClusterSlotsResp,
+    ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq,
+    LeaseReleaseReq, LeaseRenewReq, LeaseResp, MGetReq, MGetResp, MSetReq, QAckReq, QAckResp,
+    QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq,
+    QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq, RateLimitResp, SetReq, TouchReq,
+    TtlResp, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
 };
 use crate::wire::{
     CHUNK_FLAGS_MASK, ChunkStatus, ChunkStreamState, FLAG_ANALYZE, FLAG_CHUNK_ABORT,
-    FLAG_CHUNK_END, FLAG_CHUNK_MORE, FLAG_CRC32C, FLAG_PERF, MTR1_MAGIC, MTR1_MAX_FRAME_LEN,
-    MTR1_VERSION, MtrFrame, MtrHeader, MtrOp, encode_frame_into, read_frame,
+    FLAG_CHUNK_END, FLAG_CHUNK_MORE, FLAG_CRC32C, FLAG_PERF, FLAG_READ_REPLICA, MTR1_MAGIC,
+    MTR1_MAX_FRAME_LEN, MTR1_VERSION, MtrFrame, MtrHeader, MtrOp, encode_frame_into, read_frame,
 };
 
 pub struct MetatronClient {
@@ -26,6 +26,7 @@ pub struct MetatronClient {
     analyze: bool,
     perf: bool,
     crc32c: bool,
+    read_replica: bool,
     last_analyze: Option<Vec<u8>>,
     payload_buf: Vec<u8>,
     write_buf: Vec<u8>,
@@ -52,6 +53,7 @@ impl MetatronClient {
             analyze: false,
             perf: false,
             crc32c: true,
+            read_replica: false,
             last_analyze: None,
             payload_buf: Vec::with_capacity(4096),
             write_buf: Vec::with_capacity(4096),
@@ -78,6 +80,16 @@ impl MetatronClient {
 
     pub fn set_crc32c(&mut self, enabled: bool) {
         self.crc32c = enabled;
+    }
+
+    pub fn set_read_replica(&mut self, enabled: bool) {
+        self.read_replica = enabled;
+    }
+
+    pub fn cluster_slots(&mut self) -> Result<ClusterSlotsResp> {
+        let flags = self.default_flags();
+        let frame = self.request_chunked(MtrOp::ClusterSlots, flags, &[], MTR1_MAX_FRAME_LEN)?;
+        ClusterSlotsResp::decode(&frame.payload)
     }
 
     pub fn last_analyze(&self) -> Option<&[u8]> {
@@ -678,6 +690,9 @@ impl MetatronClient {
         }
         if self.perf {
             flags |= FLAG_PERF;
+        }
+        if self.read_replica {
+            flags |= FLAG_READ_REPLICA;
         }
         flags
     }

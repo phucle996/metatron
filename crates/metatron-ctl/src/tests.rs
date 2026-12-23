@@ -675,3 +675,78 @@ fn analyze_report_formatting() {
 
     assert_eq!(formatted, format!("hello\n{}", report.format_text()));
 }
+
+#[test]
+fn cluster_and_repl_cli_commands() {
+    let ns_repl = parse_args([
+        "ns",
+        "create",
+        "10",
+        "durable-q",
+        "--mode",
+        "durable",
+        "--ram-mb",
+        "64",
+        "--default-ttl-ms",
+        "60000",
+        "--repl-mode",
+        "semisync",
+        "--rf",
+        "2",
+    ])
+    .unwrap();
+    let WireRequest::Mtr { op, payload, .. } = ns_repl.compile().unwrap() else {
+        panic!("expected mtr");
+    };
+    assert_eq!(op, MtrOp::NsCreate);
+    let decoded = NsCreateReq::decode(&payload).unwrap();
+    assert_eq!(decoded.replication_factor, 2);
+
+    assert_eq!(
+        parse_args(["cluster", "status"])
+            .unwrap()
+            .compile()
+            .unwrap(),
+        WireRequest::Mtr {
+            op: MtrOp::ClusterStatus,
+            flags: 0,
+            payload: Vec::new(),
+        }
+    );
+    assert_eq!(
+        parse_args(["cluster", "slots"]).unwrap().compile().unwrap(),
+        WireRequest::Mtr {
+            op: MtrOp::ClusterSlots,
+            flags: 0,
+            payload: Vec::new(),
+        }
+    );
+    assert_eq!(
+        parse_args(["repl", "status"]).unwrap().compile().unwrap(),
+        WireRequest::Mtr {
+            op: MtrOp::ReplStatus,
+            flags: 0,
+            payload: Vec::new(),
+        }
+    );
+    let join = parse_args([
+        "cluster",
+        "join",
+        "2",
+        "127.0.0.1:7421",
+        "127.0.0.1:7521",
+        "--cores",
+        "4",
+    ])
+    .unwrap();
+    let WireRequest::Mtr { op, .. } = join.compile().unwrap() else {
+        panic!("expected mtr");
+    };
+    assert_eq!(op, MtrOp::ClusterJoin);
+
+    let promote = parse_args(["cluster", "promote", "10", "2", "--min-epoch", "3"]).unwrap();
+    let WireRequest::Mtr { op, .. } = promote.compile().unwrap() else {
+        panic!("expected mtr");
+    };
+    assert_eq!(op, MtrOp::ClusterPromote);
+}

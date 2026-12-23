@@ -3,21 +3,23 @@ use std::io::Cursor;
 use metatron_core::{
     FLAG_ANALYZE, FLAG_CHUNK_ABORT, FLAG_CHUNK_END, FLAG_CHUNK_MORE, FLAG_CRC32C, FLAG_ZSTD, JobId,
     JobPriority, MTR1_HEADER_LEN, MTR1_MAGIC, MTR1_MAX_FRAME_LEN, MTR1_VERSION, MetatronError,
-    MtrOp, NamespaceMode, NamespaceSpec, NsId, PermMask,
+    MtrOp, NamespaceMode, NamespaceSpec, NsId, PermMask, ReplicationMode,
 };
 
 use crate::{
     AuthReq, AuthResp, BackupRunReq, BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp,
     BitOpReq, BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ChunkStatus,
-    ChunkStreamState, CtlFrame, CtlOp, ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, IncrResp,
-    KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MCTL_HEADER_LEN, MGetReq,
-    MGetResp, MSetReq, MtrFrame, MtrHeader, NsCreateReq, NsDropReq, NsListResp, NsStatsResp,
-    QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq,
-    QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq,
-    RateLimitResp, RestoreRunReq, SetReq, TouchReq, TtlResp, UserGrantReq, UserRevokeReq,
-    ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq, encode_ctl_frame,
-    encode_frame, read_ctl_frame, read_ctl_frame_bytes, read_frame, read_frame_bytes,
-    write_ctl_frame, write_frame,
+    ChunkStreamState, ClusterDurableGroupStatus, ClusterJoinReq, ClusterLeaveReq,
+    ClusterNodeEndpoint, ClusterNodeStatus, ClusterPromoteReq, ClusterSlotsResp, ClusterStatusResp,
+    CtlFrame, CtlOp, ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq,
+    LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MCTL_HEADER_LEN, MGetReq, MGetResp,
+    MSetReq, MtrFrame, MtrHeader, NsCreateReq, NsDropReq, NsListResp, NsStatsResp, QAckReq,
+    QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq, QEnqueueResp,
+    QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq, RateLimitResp,
+    ReplGroupStatus, ReplStatusResp, RestoreRunReq, SetReq, TouchReq, TtlResp, UserGrantReq,
+    UserRevokeReq, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
+    encode_ctl_frame, encode_frame, read_ctl_frame, read_ctl_frame_bytes, read_frame,
+    read_frame_bytes, write_ctl_frame, write_frame,
 };
 
 fn assert_roundtrip<T>(val: &T)
@@ -209,7 +211,67 @@ fn payload_roundtrip() {
         perms: PermMask::ALL,
     });
     assert_roundtrip(&ErrResp::from_error(&MetatronError::NotFound("k".into())));
-    assert_roundtrip(&NsCreateReq { spec: spec.clone() });
+    assert_roundtrip(&NsCreateReq::standalone(spec.clone()));
+    assert_roundtrip(&NsCreateReq {
+        spec: spec.clone(),
+        replication_mode: ReplicationMode::SemiSync,
+        replication_factor: 2,
+    });
+    assert_roundtrip(&ClusterStatusResp {
+        cluster_enabled: true,
+        node_id: 1,
+        raft_role: "Leader".into(),
+        raft_term: 4,
+        leader_id: Some(1),
+        topology_epoch: 7,
+        nodes: vec![ClusterNodeStatus {
+            node_id: 1,
+            client_addr: "127.0.0.1:7420".into(),
+            peer_addr: "127.0.0.1:7520".into(),
+            core_count: 4,
+            alive: true,
+        }],
+        durable_groups: vec![ClusterDurableGroupStatus {
+            ns_id: NsId(3),
+            term_epoch: 2,
+            primary_node: 1,
+            replica_nodes: vec![2],
+            replication_mode: ReplicationMode::SemiSync,
+            replication_factor: 2,
+        }],
+    });
+    assert_roundtrip(&ClusterSlotsResp {
+        topology_epoch: 7,
+        slot_owners: vec![1, 2, 3, 1],
+        nodes: vec![ClusterNodeEndpoint {
+            node_id: 1,
+            client_addr: "127.0.0.1:7420".into(),
+            alive: true,
+        }],
+    });
+    assert_roundtrip(&ClusterJoinReq {
+        node_id: 4,
+        client_addr: "10.0.0.4:7420".into(),
+        peer_addr: "10.0.0.4:7520".into(),
+        core_count: 8,
+    });
+    assert_roundtrip(&ClusterLeaveReq { node_id: 4 });
+    assert_roundtrip(&ClusterPromoteReq {
+        ns_id: NsId(3),
+        new_primary: 2,
+        min_epoch: 5,
+    });
+    assert_roundtrip(&ReplStatusResp {
+        node_id: 1,
+        groups: vec![ReplGroupStatus {
+            ns_id: NsId(3),
+            term_epoch: 2,
+            role: "Primary".into(),
+            primary_node: 1,
+            local_lsn: 42,
+            peer_lsns: vec![(2, 42)],
+        }],
+    });
     assert_roundtrip(&NsDropReq { ns_id: NsId(3) });
     assert_roundtrip(&stats);
     assert_roundtrip(&NsListResp {

@@ -17,6 +17,8 @@ metatron-wal = { workspace = true }
 metatron-engine = { workspace = true }
 metatron-backup = { workspace = true }
 metatron-observability = { workspace = true }
+metatron-raft = { workspace = true }
+metatron-repl = { workspace = true }
 metatron-wire = { workspace = true }
 arc-swap = { workspace = true }
 hashbrown = { workspace = true }

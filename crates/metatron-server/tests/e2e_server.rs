@@ -7,23 +7,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use metatron_backup::BackupSummary;
-use metatron_config::MetatronConfig;
+use metatron_config::{ClusterPeerConfig, MetatronConfig};
 use metatron_core::{
-    FLAG_ANALYZE, FLAG_CACHE_SKIPPED_PRESSURE, FLAG_CHUNK_END, FLAG_CHUNK_MORE, FLAG_CRC32C,
-    FLAG_DEDUP_CACHE_HIT, FLAG_PERF, JobId, JobPriority, MTR1_MAGIC, MTR1_VERSION, MtrOp,
-    NamespaceMode, NamespaceSpec, NsId, PermMask,
+    BitOpKind, FLAG_ANALYZE, FLAG_CACHE_SKIPPED_PRESSURE, FLAG_CHUNK_END, FLAG_CHUNK_MORE,
+    FLAG_CRC32C, FLAG_DEDUP_CACHE_HIT, FLAG_PERF, FLAG_READ_REPLICA, JobId, JobPriority,
+    MTR1_MAGIC, MTR1_VERSION, MtrOp, NamespaceMode, NamespaceSpec, NsId, PermMask, ReplicationMode,
+    decode_fencing_epoch, route_key_slot,
 };
 use metatron_observability::{AnalyzeReport, PmuMode};
 use metatron_server::MetatronServer;
 use metatron_wire::{
-    AuthReq, AuthResp, BackupRunReq, BoolResp, CasReq, CasResp, CtlFrame, CtlOp, ErrResp, HDelReq,
-    HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq,
-    LeaseResp, MGetReq, MGetResp, MSetReq, MtrFrame, MtrHeader, NsCreateReq, NsDropReq, NsListResp,
-    NsStatsResp, QAckReq, QAckResp, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq,
-    QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq,
-    RateLimitResp, RestoreRunReq, SetReq, TouchReq, TtlResp, UserGrantReq, ValueResp, WirePayload,
-    ZAddReq, ZRangeReq, ZRangeResp, ZRemReq, read_ctl_frame, read_frame, write_ctl_frame,
-    write_frame,
+    AuthReq, AuthResp, BackupRunReq, BitCountReq, BitCountResp, BitMaskReq, BitMaskResp, BoolResp,
+    CasReq, CasResp, ClusterPromoteReq, ClusterSlotsResp, ClusterStatusResp, CtlFrame, CtlOp,
+    ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq,
+    LeaseReleaseReq, LeaseRenewReq, LeaseResp, MGetReq, MGetResp, MSetReq, MtrFrame, MtrHeader,
+    NsCreateReq, NsDropReq, NsListResp, NsStatsResp, QAckReq, QAckResp, QDlqPeekReq, QDlqPeekResp,
+    QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq,
+    QStatsResp, RateLimitReq, RateLimitResp, ReplStatusResp, RestoreRunReq, SetReq, TouchReq,
+    TtlResp, UserGrantReq, ValueResp, WirePayload, ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
+    read_ctl_frame, read_frame, write_ctl_frame, write_frame,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -216,15 +218,13 @@ fn rbac_zero_fallback_analyze_perf_and_metrics() {
     root.call_ok(
         MtrOp::NsCreate,
         0,
-        &NsCreateReq {
-            spec: NamespaceSpec {
-                ns_id: NsId(1),
-                name: String::from("tenant-a"),
-                mode: NamespaceMode::Ephemeral,
-                ram_limit_bytes: 16 * 1024 * 1024,
-                default_ttl_ms: 60_000,
-            },
-        },
+        &NsCreateReq::standalone(NamespaceSpec {
+            ns_id: NsId(1),
+            name: String::from("tenant-a"),
+            mode: NamespaceMode::Ephemeral,
+            ram_limit_bytes: 16 * 1024 * 1024,
+            default_ttl_ms: 60_000,
+        }),
     );
 
     let mut root_ns1 = TestClient::connect(addr);
@@ -393,28 +393,24 @@ fn kv_atomic_quota_and_queue_synergy() {
     root.call_ok(
         MtrOp::NsCreate,
         0,
-        &NsCreateReq {
-            spec: NamespaceSpec {
-                ns_id: NsId(2),
-                name: String::from("app"),
-                mode: NamespaceMode::Ephemeral,
-                ram_limit_bytes: 32 * 1024 * 1024,
-                default_ttl_ms: 60_000,
-            },
-        },
+        &NsCreateReq::standalone(NamespaceSpec {
+            ns_id: NsId(2),
+            name: String::from("app"),
+            mode: NamespaceMode::Ephemeral,
+            ram_limit_bytes: 32 * 1024 * 1024,
+            default_ttl_ms: 60_000,
+        }),
     );
     root.call_ok(
         MtrOp::NsCreate,
         0,
-        &NsCreateReq {
-            spec: NamespaceSpec {
-                ns_id: NsId(3),
-                name: String::from("tiny"),
-                mode: NamespaceMode::Ephemeral,
-                ram_limit_bytes: 1024,
-                default_ttl_ms: 60_000,
-            },
-        },
+        &NsCreateReq::standalone(NamespaceSpec {
+            ns_id: NsId(3),
+            name: String::from("tiny"),
+            mode: NamespaceMode::Ephemeral,
+            ram_limit_bytes: 1024,
+            default_ttl_ms: 60_000,
+        }),
     );
     root.call_ok(
         MtrOp::UserGrant,
@@ -1162,15 +1158,13 @@ fn backup_restore_and_wal_restart() {
     root1.call_ok(
         MtrOp::NsCreate,
         0,
-        &NsCreateReq {
-            spec: NamespaceSpec {
-                ns_id: NsId(10),
-                name: String::from("orders"),
-                mode: NamespaceMode::Durable,
-                ram_limit_bytes: 32 * 1024 * 1024,
-                default_ttl_ms: 600_000,
-            },
-        },
+        &NsCreateReq::standalone(NamespaceSpec {
+            ns_id: NsId(10),
+            name: String::from("orders"),
+            mode: NamespaceMode::Durable,
+            ram_limit_bytes: 32 * 1024 * 1024,
+            default_ttl_ms: 600_000,
+        }),
     );
     root1.call_ok(
         MtrOp::UserGrant,
@@ -1426,4 +1420,427 @@ fn backup_restore_and_wal_restart() {
     assert_eq!(q_restored.payload, b"ship-order-99");
 
     server2.shutdown();
+}
+
+fn alloc_free_local_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+#[test]
+fn three_node_cluster_rbac_sync_ephemeral_slots_and_durable_failover() {
+    let dir1 = TestDir::new("cluster-n1");
+    let dir2 = TestDir::new("cluster-n2");
+    let dir3 = TestDir::new("cluster-n3");
+
+    let p1 = alloc_free_local_port();
+    let p2 = alloc_free_local_port();
+    let p3 = alloc_free_local_port();
+
+    let peers = vec![
+        ClusterPeerConfig {
+            node_id: 1,
+            peer_addr: format!("127.0.0.1:{p1}"),
+        },
+        ClusterPeerConfig {
+            node_id: 2,
+            peer_addr: format!("127.0.0.1:{p2}"),
+        },
+        ClusterPeerConfig {
+            node_id: 3,
+            peer_addr: format!("127.0.0.1:{p3}"),
+        },
+    ];
+
+    let make_cfg = |dir: &TestDir, node_id: u16, peer_port: u16| {
+        let mut cfg = dir.config(false);
+        cfg.node_id = node_id;
+        cfg.cluster.enabled = true;
+        cfg.cluster.peer_addr = format!("127.0.0.1:{peer_port}");
+        cfg.cluster.peers = peers.clone();
+        cfg.cluster.heartbeat_ms = 30;
+        cfg.cluster.election_timeout_min_ms = 120;
+        cfg.cluster.election_timeout_max_ms = 240;
+        cfg
+    };
+
+    let s1 = MetatronServer::start_for_test(make_cfg(&dir1, 1, p1), 2).unwrap();
+    let s2 = MetatronServer::start_for_test(make_cfg(&dir2, 2, p2), 2).unwrap();
+    let s3 = MetatronServer::start_for_test(make_cfg(&dir3, 3, p3), 2).unwrap();
+
+    let addrs = [
+        (1u32, s1.listen_addr()),
+        (2u32, s2.listen_addr()),
+        (3u32, s3.listen_addr()),
+    ];
+
+    // Wait until a Raft leader is elected and all 3 nodes are registered & alive
+    let mut leader_id = 0u32;
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        for &(nid, addr) in &addrs {
+            let mut c = TestClient::connect(addr);
+            if c.auth(0, "root", "root-secret").is_err() {
+                continue;
+            }
+            let f = c.call_raw(MtrOp::ClusterStatus, 0, 0, Vec::new());
+            if f.header.opcode == MtrOp::Ok
+                && let Ok(st) = ClusterStatusResp::decode(&f.payload)
+                && st.raft_role == "Leader"
+                && st.nodes.iter().filter(|n| n.alive).count() == 3
+            {
+                leader_id = nid;
+                break;
+            }
+        }
+        if leader_id != 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_ne!(
+        leader_id, 0,
+        "3-node cluster must elect a leader and register all 3 nodes"
+    );
+
+    let leader_addr = addrs.iter().find(|&&(id, _)| id == leader_id).unwrap().1;
+    let follower_addr = addrs.iter().find(|&&(id, _)| id != leader_id).unwrap().1;
+
+    // 1. Metadata write to a follower is rejected with 307 NotLeader
+    let mut follower_root = TestClient::connect(follower_addr);
+    follower_root.auth(0, "root", "root-secret").unwrap();
+    let err_not_leader = follower_root.call_err(
+        MtrOp::NsCreate,
+        0,
+        &NsCreateReq::standalone(NamespaceSpec {
+            ns_id: NsId(99),
+            name: "should-fail".into(),
+            mode: NamespaceMode::Ephemeral,
+            ram_limit_bytes: 4 * 1024 * 1024,
+            default_ttl_ms: 60_000,
+        }),
+    );
+    assert_eq!(err_not_leader.code, 307);
+
+    // 2. Create Ephemeral cache ns=20 + Durable rf=2 SemiSync ns=21 + centralized user on leader
+    let mut leader_root = TestClient::connect(leader_addr);
+    leader_root.auth(0, "root", "root-secret").unwrap();
+    leader_root.call_ok(
+        MtrOp::NsCreate,
+        0,
+        &NsCreateReq {
+            spec: NamespaceSpec {
+                ns_id: NsId(20),
+                name: "hot-cache".into(),
+                mode: NamespaceMode::Ephemeral,
+                ram_limit_bytes: 16 * 1024 * 1024,
+                default_ttl_ms: 60_000,
+            },
+            replication_mode: ReplicationMode::None,
+            replication_factor: 1,
+        },
+    );
+    leader_root.call_ok(
+        MtrOp::NsCreate,
+        0,
+        &NsCreateReq {
+            spec: NamespaceSpec {
+                ns_id: NsId(21),
+                name: "durable-orders".into(),
+                mode: NamespaceMode::Durable,
+                ram_limit_bytes: 16 * 1024 * 1024,
+                default_ttl_ms: 60_000,
+            },
+            replication_mode: ReplicationMode::SemiSync,
+            replication_factor: 2,
+        },
+    );
+    let app_perms = PermMask::READ.union(PermMask::WRITE).union(PermMask::QUEUE);
+    leader_root.call_ok(
+        MtrOp::UserGrant,
+        0,
+        &UserGrantReq {
+            username: "svc_app".into(),
+            password: Some("app-secret-123".into()),
+            ns_id: NsId(20),
+            perms: app_perms,
+        },
+    );
+    leader_root.call_ok(
+        MtrOp::UserGrant,
+        0,
+        &UserGrantReq {
+            username: "svc_app".into(),
+            password: None,
+            ns_id: NsId(21),
+            perms: app_perms,
+        },
+    );
+
+    // Wait briefly for followers to apply Raft entries and verify centralized RBAC auth on ALL 3 nodes!
+    let auth_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    for &(_, addr) in &addrs {
+        loop {
+            let mut app = TestClient::connect(addr);
+            if app.auth(20, "svc_app", "app-secret-123").is_ok()
+                && app.auth(21, "svc_app", "app-secret-123").is_ok()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < auth_deadline,
+                "centralized RBAC failed to replicate to {addr}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    // 3. Ephemeral Cache (RF=1): verify ClusterSlots + Moved (301) redirect on non-owner node
+    let slots_frame = leader_root.call_raw(MtrOp::ClusterSlots, 0, 0, Vec::new());
+    assert_eq!(slots_frame.header.opcode, MtrOp::Ok);
+    let slots = ClusterSlotsResp::decode(&slots_frame.payload).unwrap();
+    assert_eq!(slots.slot_owners.len(), 1024);
+    let cache_key = b"session:user:42";
+    let slot = route_key_slot(NsId(20), cache_key);
+    let owner_node = slots.slot_owners[slot as usize];
+    let owner_addr = addrs.iter().find(|&&(id, _)| id == owner_node).unwrap().1;
+    let non_owner_addr = addrs.iter().find(|&&(id, _)| id != owner_node).unwrap().1;
+
+    let mut wrong_cache_client = TestClient::connect(non_owner_addr);
+    wrong_cache_client
+        .auth(20, "svc_app", "app-secret-123")
+        .unwrap();
+    let moved_err = wrong_cache_client.call_err(
+        MtrOp::Set,
+        0,
+        &SetReq {
+            key: cache_key.to_vec(),
+            value: b"cached-v1".to_vec(),
+            ttl_ms: 60_000,
+            pinned: false,
+        },
+    );
+    assert_eq!(moved_err.code, 301);
+
+    let mut owner_cache_client = TestClient::connect(owner_addr);
+    owner_cache_client
+        .auth(20, "svc_app", "app-secret-123")
+        .unwrap();
+    owner_cache_client.call_ok(
+        MtrOp::Set,
+        0,
+        &SetReq {
+            key: cache_key.to_vec(),
+            value: b"cached-v1".to_vec(),
+            ttl_ms: 60_000,
+            pinned: false,
+        },
+    );
+
+    // 4. Durable Group (ns=21, RF=2, SemiSync): write KV + Bitmask + Lease + Queue on primary
+    let status_frame = leader_root.call_raw(MtrOp::ClusterStatus, 0, 0, Vec::new());
+    assert_eq!(status_frame.header.opcode, MtrOp::Ok);
+    let status = ClusterStatusResp::decode(&status_frame.payload).unwrap();
+    let dg = status
+        .durable_groups
+        .iter()
+        .find(|g| g.ns_id == NsId(21))
+        .expect("durable group for ns 21")
+        .clone();
+    assert_eq!(dg.replica_nodes.len(), 1);
+    let prim_id = dg.primary_node;
+    let rep_id = dg.replica_nodes[0];
+    let prim_addr = addrs.iter().find(|&&(id, _)| id == prim_id).unwrap().1;
+    let rep_addr = addrs.iter().find(|&&(id, _)| id == rep_id).unwrap().1;
+
+    let mut prim_client = TestClient::connect(prim_addr);
+    prim_client.auth(21, "svc_app", "app-secret-123").unwrap();
+    prim_client.call_ok(
+        MtrOp::Set,
+        0,
+        &SetReq {
+            key: b"order:100".to_vec(),
+            value: b"paid".to_vec(),
+            ttl_ms: 60_000,
+            pinned: false,
+        },
+    );
+    let bm = BitMaskResp::decode(
+        &prim_client
+            .call_ok(
+                MtrOp::BitMask,
+                0,
+                &BitMaskReq {
+                    key: b"perm:mask".to_vec(),
+                    byte_offset: 0,
+                    op: BitOpKind::Or,
+                    mask: vec![0xF0, 0x0F],
+                    ttl_ms: 60_000,
+                    pinned: false,
+                },
+            )
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(bm.popcount, 8);
+    let lease1 = LeaseResp::decode(
+        &prim_client
+            .call_ok(
+                MtrOp::LeaseAcquire,
+                0,
+                &LeaseAcquireReq {
+                    key: b"lock:pay".to_vec(),
+                    owner: b"w1".to_vec(),
+                    ttl_ms: 60_000,
+                },
+            )
+            .payload,
+    )
+    .unwrap();
+    assert!(lease1.acquired);
+    let epoch1 = decode_fencing_epoch(lease1.fencing_token);
+    assert_eq!(epoch1, dg.term_epoch);
+
+    prim_client.call_ok(
+        MtrOp::QEnqueue,
+        0,
+        &QEnqueueReq {
+            queue: "dispatch".into(),
+            dedup_key: None,
+            priority: JobPriority::High,
+            delay_ms: 0,
+            max_retries: 2,
+            payload: b"ship-100".to_vec(),
+        },
+    );
+
+    // 5. Verify Replica blocks normal read (Moved 301), allows FLAG_READ_REPLICA read with synced data
+    let mut rep_client = TestClient::connect(rep_addr);
+    rep_client.auth(21, "svc_app", "app-secret-123").unwrap();
+    let rep_moved = rep_client.call_err(
+        MtrOp::Get,
+        0,
+        &KeyReq {
+            key: b"order:100".to_vec(),
+        },
+    );
+    assert_eq!(rep_moved.code, 301);
+
+    let rep_val = ValueResp::decode(
+        &rep_client
+            .call_ok(
+                MtrOp::Get,
+                FLAG_READ_REPLICA,
+                &KeyReq {
+                    key: b"order:100".to_vec(),
+                },
+            )
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(rep_val.value.as_deref(), Some(b"paid".as_slice()));
+
+    let rep_bc = BitCountResp::decode(
+        &rep_client
+            .call_ok(
+                MtrOp::BitCount,
+                FLAG_READ_REPLICA,
+                &BitCountReq {
+                    key: b"perm:mask".to_vec(),
+                    start_byte: 0,
+                    end_byte: -1,
+                },
+            )
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(rep_bc.count, 8);
+
+    // Verify ReplStatus reports the active replication group
+    let rstat_frame = leader_root.call_raw(MtrOp::ReplStatus, 0, 0, Vec::new());
+    assert_eq!(rstat_frame.header.opcode, MtrOp::Ok);
+    let rstat = ReplStatusResp::decode(&rstat_frame.payload).unwrap();
+    assert!(rstat.groups.iter().any(|g| g.ns_id == NsId(21)));
+
+    // 6. Promote Replica to Primary via Metadata Raft -> old Primary is fenced, new Primary has higher epoch!
+    leader_root.call_ok(
+        MtrOp::ClusterPromote,
+        0,
+        &ClusterPromoteReq {
+            ns_id: NsId(21),
+            new_primary: rep_id,
+            min_epoch: dg.term_epoch,
+        },
+    );
+
+    // Wait briefly for promotion + ReplFence propagation
+    let promo_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let f = prim_client.call_raw(
+            MtrOp::Set,
+            0,
+            21,
+            SetReq {
+                key: b"order:stale".to_vec(),
+                value: b"blocked".to_vec(),
+                ttl_ms: 60_000,
+                pinned: false,
+            }
+            .encode()
+            .unwrap(),
+        );
+        if f.header.opcode == MtrOp::Err {
+            let err = ErrResp::decode(&f.payload).unwrap();
+            assert!(err.code == 301 || err.code == 307);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < promo_deadline,
+            "old primary must be fenced after promote"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    // Wait briefly for the promoted replica to apply the committed promotion entry
+    let mut rep_root = TestClient::connect(rep_addr);
+    rep_root.auth(0, "root", "root-secret").unwrap();
+    loop {
+        let sf = rep_root.call_raw(MtrOp::ClusterStatus, 0, 0, Vec::new());
+        if sf.header.opcode == MtrOp::Ok
+            && let Ok(st) = ClusterStatusResp::decode(&sf.payload)
+            && st
+                .durable_groups
+                .iter()
+                .any(|g| g.ns_id == NsId(21) && g.primary_node == rep_id && g.term_epoch > epoch1)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < promo_deadline,
+            "promoted replica must observe new primary epoch"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // New primary serves writes, preserves replicated queue job, and emits strictly higher fencing epoch
+    let job = QLeaseJobResp::decode(
+        &rep_client
+            .call_ok(
+                MtrOp::QLeaseJob,
+                0,
+                &QLeaseJobReq {
+                    queue: "dispatch".into(),
+                    visibility_ms: 30_000,
+                },
+            )
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(job.payload, b"ship-100");
+    assert!(job.fencing_token > lease1.fencing_token);
+    assert!(decode_fencing_epoch(job.fencing_token) > epoch1);
+
+    s1.shutdown();
+    s2.shutdown();
+    s3.shutdown();
 }

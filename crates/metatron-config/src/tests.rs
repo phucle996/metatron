@@ -56,6 +56,17 @@ s3_access_key = "AKIA"
 s3_secret_key = "vseal:v1:abc"
 chunk_size_kb = 8_192
 chunk_timeout_ms = 45_000
+
+[cluster]
+enabled = true
+peer_addr = "127.0.0.1:7520"
+advertise_client_addr = "10.0.0.1:7420"
+peers = "1=10.0.0.1:7520,2=10.0.0.2:7520,3=10.0.0.3:7520"
+heartbeat_ms = 40
+election_timeout_min_ms = 180
+election_timeout_max_ms = 360
+repl_backlog_mb = 128
+semisync_timeout_ms = 1_500
 "#;
 
     let cfg = from_toml_str(toml).unwrap();
@@ -69,6 +80,10 @@ chunk_timeout_ms = 45_000
     assert_eq!(cfg.observability.log_level, LogLevel::Debug);
     assert!(cfg.observability.metrics_enabled);
     assert_eq!(cfg.backup.chunk_size_kb, 8192);
+    assert!(cfg.cluster.enabled);
+    assert_eq!(cfg.cluster.peers.len(), 3);
+    assert_eq!(cfg.cluster.peers[1].node_id, 2);
+    assert_eq!(cfg.cluster.repl_backlog_mb, 128);
 
     let tmp = std::env::temp_dir().join(format!("metatron-cfg-{}.toml", std::process::id()));
     fs::write(&tmp, toml).unwrap();

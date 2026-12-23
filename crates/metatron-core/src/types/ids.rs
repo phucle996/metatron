@@ -3,6 +3,81 @@ use serde::{Deserialize, Serialize};
 use crate::types::error::{MetatronError, Result};
 
 pub const SYSTEM_NS_ID: NsId = NsId(0);
+pub const CLUSTER_SLOTS: usize = 1024;
+pub const FENCING_SEQ_MASK: u64 = (1u64 << 40) - 1;
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[repr(transparent)]
+pub struct NodeId(pub u32);
+
+#[inline]
+pub const fn encode_fencing_token(term_epoch: u64, local_seq: u64) -> u64 {
+    (term_epoch << 40) | (local_seq & FENCING_SEQ_MASK)
+}
+
+#[inline]
+pub const fn decode_fencing_epoch(token: u64) -> u64 {
+    token >> 40
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ReplicationMode {
+    #[default]
+    None = 0,
+    Async = 1,
+    SemiSync = 2,
+}
+
+impl ReplicationMode {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Async),
+            2 => Ok(Self::SemiSync),
+            _ => Err(MetatronError::InvalidArgument(format!(
+                "unknown replication mode: {v}"
+            ))),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Result<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "none" | "off" => Ok(Self::None),
+            "async" => Ok(Self::Async),
+            "semisync" | "semi_sync" | "semi-sync" | "sync" => Ok(Self::SemiSync),
+            _ => Err(MetatronError::InvalidArgument(format!(
+                "unknown replication mode: {name}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ReplRole {
+    #[default]
+    Standalone = 0,
+    Primary = 1,
+    Replica = 2,
+    Fenced = 3,
+}
+
+impl ReplRole {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Standalone),
+            1 => Ok(Self::Primary),
+            2 => Ok(Self::Replica),
+            3 => Ok(Self::Fenced),
+            _ => Err(MetatronError::InvalidArgument(format!(
+                "unknown replication role: {v}"
+            ))),
+        }
+    }
+}
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,

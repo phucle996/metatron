@@ -13,18 +13,19 @@ pub use crc32c::{crc32c, crc32c_append};
 pub use error::{Error, Result};
 pub use payload::{
     AuthReq, AuthResp, BitCountReq, BitCountResp, BitGetReq, BitMaskReq, BitMaskResp, BitOpReq,
-    BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ErrResp, HDelReq,
-    HGetReq, HSetReq, IncrReq, IncrResp, KeyReq, LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq,
-    LeaseResp, MGetReq, MGetResp, MSetReq, QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp,
-    QDlqRequeueReq, QEnqueueReq, QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq,
-    QStatsResp, RateLimitReq, RateLimitResp, SetReq, TouchReq, TtlResp, ValueResp, WirePayload,
-    ZAddReq, ZRangeReq, ZRangeResp, ZRemReq,
+    BitOpResp, BitPosReq, BitPosResp, BitSetReq, BoolResp, CasReq, CasResp, ClusterNodeEndpoint,
+    ClusterSlotsResp, ErrResp, HDelReq, HGetReq, HSetReq, IncrReq, IncrResp, KeyReq,
+    LeaseAcquireReq, LeaseReleaseReq, LeaseRenewReq, LeaseResp, MGetReq, MGetResp, MSetReq,
+    QAckReq, QAckResp, QDlqItem, QDlqPeekReq, QDlqPeekResp, QDlqRequeueReq, QEnqueueReq,
+    QEnqueueResp, QLeaseJobReq, QLeaseJobResp, QNackReq, QStatsReq, QStatsResp, RateLimitReq,
+    RateLimitResp, SetReq, TouchReq, TtlResp, ValueResp, WirePayload, ZAddReq, ZRangeReq,
+    ZRangeResp, ZRemReq,
 };
 pub use wire::{
     BitOpKind, CHUNK_FLAGS_MASK, ChunkStatus, ChunkStreamState, FLAG_ANALYZE,
     FLAG_CACHE_SKIPPED_PRESSURE, FLAG_CHUNK_ABORT, FLAG_CHUNK_END, FLAG_CHUNK_MORE, FLAG_CRC32C,
-    FLAG_DEDUP_CACHE_HIT, FLAG_PERF, FLAG_ZSTD, JobPriority, MTR1_HEADER_LEN, MTR1_MAGIC,
-    MTR1_MAX_FRAME_LEN, MTR1_VERSION, MtrFrame, MtrHeader, MtrOp, PERM_ADMIN, PERM_ALL,
+    FLAG_DEDUP_CACHE_HIT, FLAG_PERF, FLAG_READ_REPLICA, FLAG_ZSTD, JobPriority, MTR1_HEADER_LEN,
+    MTR1_MAGIC, MTR1_MAX_FRAME_LEN, MTR1_VERSION, MtrFrame, MtrHeader, MtrOp, PERM_ADMIN, PERM_ALL,
     PERM_ANALYZE, PERM_BACKUP, PERM_NONE, PERM_PERF, PERM_QUEUE, PERM_READ, PERM_WRITE,
     encode_frame, encode_frame_into, read_frame, read_frame_bytes, write_frame,
 };

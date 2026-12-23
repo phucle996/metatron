@@ -10,7 +10,18 @@ pub enum MetatronError {
     NamespaceExists(u32),
     QuotaExceeded(String),
     MemoryPressure(String),
-    FencingMismatch { expected: u64, actual: u64 },
+    FencingMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    Moved {
+        epoch: u64,
+        slot: u16,
+        target: String,
+    },
+    NotLeader {
+        leader_hint: Option<String>,
+    },
     NotFound(String),
     CorruptData(String),
     Protocol(String),
@@ -37,6 +48,15 @@ impl fmt::Display for MetatronError {
                     "fencing token mismatch: expected {expected}, got {actual}"
                 )
             }
+            Self::Moved {
+                epoch,
+                slot,
+                target,
+            } => write!(f, "MOVED {epoch} {slot} {target}"),
+            Self::NotLeader { leader_hint } => match leader_hint {
+                Some(hint) => write!(f, "NOT_LEADER {hint}"),
+                None => write!(f, "NOT_LEADER"),
+            },
             Self::NotFound(s) => write!(f, "not found: {s}"),
             Self::CorruptData(s) => write!(f, "corrupt data: {s}"),
             Self::Protocol(s) => write!(f, "protocol error: {s}"),
@@ -58,6 +78,8 @@ impl From<io::Error> for MetatronError {
 impl MetatronError {
     pub const fn code(&self) -> u16 {
         match self {
+            Self::Moved { .. } => 301,
+            Self::NotLeader { .. } => 307,
             Self::InvalidArgument(_) | Self::Protocol(_) => 400,
             Self::AuthFailed(_) => 401,
             Self::PermissionDenied(_) => 403,

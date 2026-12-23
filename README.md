@@ -9,14 +9,15 @@ It combines ultra-low-latency cache/state operations (KV, GCRA rate limiting, fe
 - **Share-Nothing Per-Core Runtime (100% Core Utilization):** Probes all host cores at boot (`boot_probe()`) and pins 1 `metatron-frontline-{i}` + 1 `metatron-logistics-{i}` (`SCHED_IDLE`) thread per core. No `--cores` flag.
 - **Flat In-RAM Data Structures (Zero Locks, Zero Pointer-Chasing):**
   - `ShardTable`: Swiss-style 16-slot SSE2 SIMD hash table (`24B` `TableSlot`, lazy TTL check, incremental rehash).
-  - `SlabArena`: 12 size classes (`32B..64KiB`) on `mmap` pages with `u64` free-bitmap (`tzcnt`) and `madvise(MADV_DONTNEED)` physical RSS reclamation.
+  - `SlabArena`: 15 size classes (`32B, 64B, 96B, 128B, 192B, 256B, 384B, 512B..64KiB`) on `mmap` pages with `u64` free-bitmap (`tzcnt`) and `madvise(MADV_DONTNEED)` physical RSS reclamation.
   - `HierarchicalTimingWheel`: 5-level `1 ms` `CoreClock` wheel (`8+6+6+6+6 = 32` bits = 512 slots covering `49.71` days, zero division) shared by KV TTL, Queue delay, and Queue visibility timeout.
 - **Deterministic Memory Governance:**
   - `LogisticsLane` monitors real cgroup v2 / `/proc/meminfo` usage with **90% → 85% hysteresis**: pauses new Cache admission at `>= 90%`, resumes at `<= 85%` as TTLs drain and `madvise(MADV_DONTNEED)` returns empty pages.
   - Strict per-`ns_id` RAM ceiling (`QuotaExceeded` on breach).
   - Dedicated **10% Reserved Queue Pool** (`queue_arena`) so Work Queues keep running even while Cache admission is paused under memory pressure.
 - **Cache + Work Queue Synergy:** `Q_ENQUEUE` checks `dedup_key` in `ShardTable` first (0B queue overhead on cache hit); `Q_ACK` enforces monotonic `fencing_token` anti-zombie checks and optionally writes the job result directly into Cache.
-- **Zero-`fork()` Durability & Backup:** Per-namespace `Ephemeral` or `Durable` mode (`io_uring` `IORING_REGISTER_BUFFERS` Commit Staging Ring with automatic POSIX downgrade) + in-RAM per-core chunked `zstd` backup/restore to local disk or S3-compatible storage (AWS SigV4).
+- **Zero-`fork()` Durability & Backup:** Per-namespace `Ephemeral` or `Durable` mode (`io_uring` `IORING_REGISTER_BUFFERS` Commit Staging Ring with automatic POSIX downgrade) + in-RAM per-core chunked `zstd` backup/restore to local disk or S3-compatible storage (AWS SigV4). `Ephemeral` cache namespaces are automatically skipped during default backups.
+- **Centralized Control Plane & Optional Durable Replication:** Self-contained Metadata Raft (`crates/metatron-raft`) on `ns_0` synchronizes centralized **Users/RBAC (`PermMask`)**, **Namespace Catalog**, **1024-slot `Ephemeral` SlotMap**, and **`Durable` replication epochs** with zero external dependencies (no etcd/Consul) and zero Raft on the data hot path. `Ephemeral` cache namespaces remain strictly `RF = 1` (zero WAL/replication/backup; automatic slot reassignment on node failure), while `Durable` namespaces support optional `Async` / `SemiSync` replication (`crates/metatron-repl`) with epoch-encoded monotonic `fencing_token` and self-fencing (`ReplFence`).
 - **Binary Wire `MTR1` (32B Header, 4 MiB Chunk Cap):** Zero RESP text parsing, 2-way chunked streaming, strict zero-fallback `ns_id` RBAC (`READ`, `WRITE`, `QUEUE`, `ADMIN`, `BACKUP`, `ANALYZE`, `PERF`), native `ANALYZE`/`PERF` PMU probes, SPSC log ring, optional HTTP `/metrics`, and standalone Polyglot SDK in `/sdk`.
 
 ## Workspace Layout
@@ -30,7 +31,9 @@ It combines ultra-low-latency cache/state operations (KV, GCRA rate limiting, fe
 - `crates/metatron-config` — Strict fail-fast `metatron.toml` parser.
 - `crates/metatron-observability` — Per-core SPSC log ring, `CoreMetricsShard` + `/metrics`, static-dispatch `OpProbe` + PMU `PERF`, `SlowQueryRing`.
 - `crates/metatron-wire` — `MTR1` 32B frame codec, chunked stream state machine, `MCTL` UDS codec.
-- `crates/metatron-server` — `metatrond` server binary (`SO_REUSEPORT` TCP/TLS, UDS admin, E2E suite).
+- `crates/metatron-raft` — Self-contained Sans-I/O Metadata Raft consensus (`ns_0` centralized RBAC, NsCatalog, 1024-slot map, Durable group epochs).
+- `crates/metatron-repl` — Lightweight Data Plane replication for `Durable` namespaces (`ReplBacklogRing`, zero-`fork()` `zstd` snapshot/delta streaming, `SemiSync`, `ReplFence`).
+- `crates/metatron-server` — `metatrond` server binary (`SO_REUSEPORT` TCP/TLS, UDS admin, cluster peer transport, E2E suite).
 - `crates/metatron-ctl` — `metatronctl` CLI binary.
 - `crates/metatron-sim` — Deterministic Simulation Testing (DST) suite.
 - `sdk/` — Standalone native Rust client (`libmetatron_client` C ABI) and bindings for C11, C++20, Zig, Go, Python, Node.js, Java, and Rust.

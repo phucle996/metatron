@@ -1,6 +1,6 @@
 use metatron_core::{
     BitOpKind, JobId, JobPriority, MTR1_MAX_FRAME_LEN, MetatronError, NamespaceMode, NamespaceSpec,
-    NsId, PermMask, Result,
+    NsId, PermMask, ReplicationMode, Result,
 };
 
 pub trait WirePayload: Sized {
@@ -426,20 +426,45 @@ impl WirePayload for ErrResp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NsCreateReq {
     pub spec: NamespaceSpec,
+    pub replication_mode: ReplicationMode,
+    pub replication_factor: u8,
+}
+
+impl NsCreateReq {
+    pub fn standalone(spec: NamespaceSpec) -> Self {
+        Self {
+            spec,
+            replication_mode: ReplicationMode::None,
+            replication_factor: 1,
+        }
+    }
 }
 
 impl WirePayload for NsCreateReq {
     fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
         let mut w = BinWriter::new(out);
         write_namespace_spec(&mut w, &self.spec)?;
+        w.write_u8(self.replication_mode as u8);
+        w.write_u8(self.replication_factor.max(1));
         w.finish()
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = BinReader::new(bytes)?;
         let spec = read_namespace_spec(&mut r)?;
+        let (replication_mode, replication_factor) = if r.remaining() == 0 {
+            (ReplicationMode::None, 1)
+        } else {
+            let mode = ReplicationMode::from_u8(r.read_u8()?)?;
+            let rf = r.read_u8()?.max(1);
+            (mode, rf)
+        };
         r.finish()?;
-        Ok(Self { spec })
+        Ok(Self {
+            spec,
+            replication_mode,
+            replication_factor,
+        })
     }
 }
 
@@ -2076,5 +2101,340 @@ impl WirePayload for BitOpResp {
             popcount,
             analyze_bytes,
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterNodeStatus {
+    pub node_id: u32,
+    pub client_addr: String,
+    pub peer_addr: String,
+    pub core_count: u16,
+    pub alive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterDurableGroupStatus {
+    pub ns_id: NsId,
+    pub term_epoch: u64,
+    pub primary_node: u32,
+    pub replica_nodes: Vec<u32>,
+    pub replication_mode: ReplicationMode,
+    pub replication_factor: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterStatusResp {
+    pub cluster_enabled: bool,
+    pub node_id: u32,
+    pub raft_role: String,
+    pub raft_term: u64,
+    pub leader_id: Option<u32>,
+    pub topology_epoch: u64,
+    pub nodes: Vec<ClusterNodeStatus>,
+    pub durable_groups: Vec<ClusterDurableGroupStatus>,
+}
+
+impl WirePayload for ClusterStatusResp {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_bool(self.cluster_enabled);
+        w.write_u32(self.node_id);
+        w.write_str(&self.raft_role)?;
+        w.write_u64(self.raft_term);
+        w.write_opt_u32(self.leader_id);
+        w.write_u64(self.topology_epoch);
+        w.write_len(self.nodes.len())?;
+        for n in &self.nodes {
+            w.write_u32(n.node_id);
+            w.write_str(&n.client_addr)?;
+            w.write_str(&n.peer_addr)?;
+            w.write_u16(n.core_count);
+            w.write_bool(n.alive);
+        }
+        w.write_len(self.durable_groups.len())?;
+        for g in &self.durable_groups {
+            w.write_u32(g.ns_id.0);
+            w.write_u64(g.term_epoch);
+            w.write_u32(g.primary_node);
+            w.write_len(g.replica_nodes.len())?;
+            for &rid in &g.replica_nodes {
+                w.write_u32(rid);
+            }
+            w.write_u8(g.replication_mode as u8);
+            w.write_u8(g.replication_factor);
+        }
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let cluster_enabled = r.read_bool()?;
+        let node_id = r.read_u32()?;
+        let raft_role = r.read_str()?;
+        let raft_term = r.read_u64()?;
+        let leader_id = r.read_opt_u32()?;
+        let topology_epoch = r.read_u64()?;
+        let n_count = r.read_count(15)?;
+        let mut nodes = Vec::with_capacity(n_count);
+        for _ in 0..n_count {
+            let nid = r.read_u32()?;
+            let client_addr = r.read_str()?;
+            let peer_addr = r.read_str()?;
+            let core_count = r.read_u16()?;
+            let alive = r.read_bool()?;
+            nodes.push(ClusterNodeStatus {
+                node_id: nid,
+                client_addr,
+                peer_addr,
+                core_count,
+                alive,
+            });
+        }
+        let g_count = r.read_count(22)?;
+        let mut durable_groups = Vec::with_capacity(g_count);
+        for _ in 0..g_count {
+            let ns_id = NsId(r.read_u32()?);
+            let term_epoch = r.read_u64()?;
+            let primary_node = r.read_u32()?;
+            let r_count = r.read_count(4)?;
+            let mut replica_nodes = Vec::with_capacity(r_count);
+            for _ in 0..r_count {
+                replica_nodes.push(r.read_u32()?);
+            }
+            let replication_mode = ReplicationMode::from_u8(r.read_u8()?)?;
+            let replication_factor = r.read_u8()?;
+            durable_groups.push(ClusterDurableGroupStatus {
+                ns_id,
+                term_epoch,
+                primary_node,
+                replica_nodes,
+                replication_mode,
+                replication_factor,
+            });
+        }
+        r.finish()?;
+        Ok(Self {
+            cluster_enabled,
+            node_id,
+            raft_role,
+            raft_term,
+            leader_id,
+            topology_epoch,
+            nodes,
+            durable_groups,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterNodeEndpoint {
+    pub node_id: u32,
+    pub client_addr: String,
+    pub alive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterSlotsResp {
+    pub topology_epoch: u64,
+    pub slot_owners: Vec<u32>,
+    pub nodes: Vec<ClusterNodeEndpoint>,
+}
+
+impl WirePayload for ClusterSlotsResp {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_u64(self.topology_epoch);
+        w.write_len(self.slot_owners.len())?;
+        for &owner in &self.slot_owners {
+            w.write_u32(owner);
+        }
+        w.write_len(self.nodes.len())?;
+        for n in &self.nodes {
+            w.write_u32(n.node_id);
+            w.write_str(&n.client_addr)?;
+            w.write_bool(n.alive);
+        }
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let topology_epoch = r.read_u64()?;
+        let s_count = r.read_count(4)?;
+        let mut slot_owners = Vec::with_capacity(s_count);
+        for _ in 0..s_count {
+            slot_owners.push(r.read_u32()?);
+        }
+        let n_count = r.read_count(9)?;
+        let mut nodes = Vec::with_capacity(n_count);
+        for _ in 0..n_count {
+            let node_id = r.read_u32()?;
+            let client_addr = r.read_str()?;
+            let alive = r.read_bool()?;
+            nodes.push(ClusterNodeEndpoint {
+                node_id,
+                client_addr,
+                alive,
+            });
+        }
+        r.finish()?;
+        Ok(Self {
+            topology_epoch,
+            slot_owners,
+            nodes,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterJoinReq {
+    pub node_id: u32,
+    pub client_addr: String,
+    pub peer_addr: String,
+    pub core_count: u16,
+}
+
+impl WirePayload for ClusterJoinReq {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_u32(self.node_id);
+        w.write_str(&self.client_addr)?;
+        w.write_str(&self.peer_addr)?;
+        w.write_u16(self.core_count);
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let node_id = r.read_u32()?;
+        let client_addr = r.read_str()?;
+        let peer_addr = r.read_str()?;
+        let core_count = r.read_u16()?;
+        r.finish()?;
+        Ok(Self {
+            node_id,
+            client_addr,
+            peer_addr,
+            core_count,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterLeaveReq {
+    pub node_id: u32,
+}
+
+impl WirePayload for ClusterLeaveReq {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_u32(self.node_id);
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let node_id = r.read_u32()?;
+        r.finish()?;
+        Ok(Self { node_id })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterPromoteReq {
+    pub ns_id: NsId,
+    pub new_primary: u32,
+    pub min_epoch: u64,
+}
+
+impl WirePayload for ClusterPromoteReq {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_u32(self.ns_id.0);
+        w.write_u32(self.new_primary);
+        w.write_u64(self.min_epoch);
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let ns_id = NsId(r.read_u32()?);
+        let new_primary = r.read_u32()?;
+        let min_epoch = r.read_u64()?;
+        r.finish()?;
+        Ok(Self {
+            ns_id,
+            new_primary,
+            min_epoch,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplGroupStatus {
+    pub ns_id: NsId,
+    pub term_epoch: u64,
+    pub role: String,
+    pub primary_node: u32,
+    pub local_lsn: u64,
+    pub peer_lsns: Vec<(u32, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplStatusResp {
+    pub node_id: u32,
+    pub groups: Vec<ReplGroupStatus>,
+}
+
+impl WirePayload for ReplStatusResp {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut w = BinWriter::new(out);
+        w.write_u32(self.node_id);
+        w.write_len(self.groups.len())?;
+        for g in &self.groups {
+            w.write_u32(g.ns_id.0);
+            w.write_u64(g.term_epoch);
+            w.write_str(&g.role)?;
+            w.write_u32(g.primary_node);
+            w.write_u64(g.local_lsn);
+            w.write_len(g.peer_lsns.len())?;
+            for &(pid, lsn) in &g.peer_lsns {
+                w.write_u32(pid);
+                w.write_u64(lsn);
+            }
+        }
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes)?;
+        let node_id = r.read_u32()?;
+        let g_count = r.read_count(28)?;
+        let mut groups = Vec::with_capacity(g_count);
+        for _ in 0..g_count {
+            let ns_id = NsId(r.read_u32()?);
+            let term_epoch = r.read_u64()?;
+            let role = r.read_str()?;
+            let primary_node = r.read_u32()?;
+            let local_lsn = r.read_u64()?;
+            let p_count = r.read_count(12)?;
+            let mut peer_lsns = Vec::with_capacity(p_count);
+            for _ in 0..p_count {
+                let pid = r.read_u32()?;
+                let lsn = r.read_u64()?;
+                peer_lsns.push((pid, lsn));
+            }
+            groups.push(ReplGroupStatus {
+                ns_id,
+                term_epoch,
+                role,
+                primary_node,
+                local_lsn,
+                peer_lsns,
+            });
+        }
+        r.finish()?;
+        Ok(Self { node_id, groups })
     }
 }

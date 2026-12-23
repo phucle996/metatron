@@ -17,6 +17,7 @@ pub const FLAG_CHUNK_END: u32 = 1 << 5;
 pub const FLAG_CHUNK_ABORT: u32 = 1 << 6;
 pub const FLAG_DEDUP_CACHE_HIT: u32 = 1 << 7;
 pub const FLAG_CACHE_SKIPPED_PRESSURE: u32 = 1 << 8;
+pub const FLAG_READ_REPLICA: u32 = 1 << 9;
 
 pub const CHUNK_FLAGS_MASK: u32 = FLAG_CHUNK_MORE | FLAG_CHUNK_END | FLAG_CHUNK_ABORT;
 
@@ -83,6 +84,18 @@ pub enum MtrOp {
     QDlqPeek = 0x0044,
     QDlqRequeue = 0x0045,
     QStats = 0x0046,
+
+    ClusterStatus = 0x0050,
+    ClusterSlots = 0x0051,
+    ClusterJoin = 0x0052,
+    ClusterLeave = 0x0053,
+    ClusterPromote = 0x0054,
+    ReplHello = 0x0055,
+    ReplSnapshotChunk = 0x0056,
+    ReplAppendBatch = 0x0057,
+    ReplAck = 0x0058,
+    ReplFence = 0x0059,
+    ReplStatus = 0x005A,
 }
 
 impl MtrOp {
@@ -134,6 +147,17 @@ impl MtrOp {
             0x0044 => Ok(Self::QDlqPeek),
             0x0045 => Ok(Self::QDlqRequeue),
             0x0046 => Ok(Self::QStats),
+            0x0050 => Ok(Self::ClusterStatus),
+            0x0051 => Ok(Self::ClusterSlots),
+            0x0052 => Ok(Self::ClusterJoin),
+            0x0053 => Ok(Self::ClusterLeave),
+            0x0054 => Ok(Self::ClusterPromote),
+            0x0055 => Ok(Self::ReplHello),
+            0x0056 => Ok(Self::ReplSnapshotChunk),
+            0x0057 => Ok(Self::ReplAppendBatch),
+            0x0058 => Ok(Self::ReplAck),
+            0x0059 => Ok(Self::ReplFence),
+            0x005A => Ok(Self::ReplStatus),
             _ => Err(Error::Protocol(format!("unknown opcode: 0x{v:04x}"))),
         }
     }

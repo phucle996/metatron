@@ -252,6 +252,84 @@ impl BackupConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterPeerConfig {
+    pub node_id: u32,
+    pub peer_addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterConfig {
+    pub enabled: bool,
+    pub peer_addr: String,
+    pub advertise_client_addr: String,
+    pub peers: Vec<ClusterPeerConfig>,
+    pub heartbeat_ms: u64,
+    pub election_timeout_min_ms: u64,
+    pub election_timeout_max_ms: u64,
+    pub repl_backlog_mb: u64,
+    pub semisync_timeout_ms: u64,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            peer_addr: String::from("127.0.0.1:7520"),
+            advertise_client_addr: String::new(),
+            peers: Vec::new(),
+            heartbeat_ms: 50,
+            election_timeout_min_ms: 200,
+            election_timeout_max_ms: 400,
+            repl_backlog_mb: 64,
+            semisync_timeout_ms: 2_000,
+        }
+    }
+}
+
+impl ClusterConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        validate_host_port(&self.peer_addr, "cluster.peer_addr")?;
+        if !self.advertise_client_addr.is_empty() {
+            validate_host_port(&self.advertise_client_addr, "cluster.advertise_client_addr")?;
+        }
+        for peer in &self.peers {
+            if peer.node_id == 0 {
+                return Err(MetatronError::InvalidArgument(
+                    "cluster peer node_id must be > 0".into(),
+                ));
+            }
+            validate_host_port(&peer.peer_addr, "cluster.peers")?;
+        }
+        if self.heartbeat_ms == 0 {
+            return Err(MetatronError::InvalidArgument(
+                "cluster.heartbeat_ms must be > 0".into(),
+            ));
+        }
+        if self.election_timeout_min_ms <= self.heartbeat_ms
+            || self.election_timeout_max_ms < self.election_timeout_min_ms
+        {
+            return Err(MetatronError::InvalidArgument(
+                "cluster election timeouts must satisfy heartbeat_ms < min <= max".into(),
+            ));
+        }
+        if self.repl_backlog_mb == 0 {
+            return Err(MetatronError::InvalidArgument(
+                "cluster.repl_backlog_mb must be > 0".into(),
+            ));
+        }
+        if self.semisync_timeout_ms == 0 {
+            return Err(MetatronError::InvalidArgument(
+                "cluster.semisync_timeout_ms must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetatronConfig {
     pub node_id: u16,
     pub data_dir: PathBuf,
@@ -262,6 +340,7 @@ pub struct MetatronConfig {
     pub memory: MemoryConfig,
     pub observability: ObservabilityConfig,
     pub backup: BackupConfig,
+    pub cluster: ClusterConfig,
 }
 
 impl Default for MetatronConfig {
@@ -276,6 +355,7 @@ impl Default for MetatronConfig {
             memory: MemoryConfig::default(),
             observability: ObservabilityConfig::default(),
             backup: BackupConfig::default(),
+            cluster: ClusterConfig::default(),
         }
     }
 }
@@ -299,6 +379,12 @@ impl MetatronConfig {
         self.memory.validate()?;
         self.observability.validate()?;
         self.backup.validate()?;
+        self.cluster.validate()?;
+        if self.cluster.enabled && self.node_id == 0 {
+            return Err(MetatronError::InvalidArgument(
+                "node_id must be > 0 when cluster.enabled = true".into(),
+            ));
+        }
         Ok(())
     }
 }

@@ -974,6 +974,42 @@ impl CoreShard {
             0
         };
 
+        if let Some(mut slot) = self.lookup_live_slot(ns_id, key, now_ms)
+            && unpack_entry_kind(slot.tag_flags)? == EntryKind::Bitmap
+            && is_slot_pinned(slot.tag_flags) == opts.pinned
+        {
+            let handle = SlabHandle(slot.slab_handle);
+            let same_len = self
+                .cache_arena
+                .get(handle, slot.key_len as usize)
+                .is_some_and(|(_, v)| v.len() == bytes.len());
+            if same_len {
+                if mode == NamespaceMode::Durable {
+                    self.wal_buf.clear();
+                    encode_wal_bitmap_set(&mut self.wal_buf, opts.pinned, expire_ms, key, bytes);
+                    self.commit_wal_buf(ns_id, WalOp::BitmapOp, probe)?;
+                }
+                if let Some(val_mut) = self.cache_arena.get_mut_val(handle, slot.key_len as usize) {
+                    val_mut.copy_from_slice(bytes);
+                }
+                if slot.expire_ms != expire_ms {
+                    slot.expire_ms = expire_ms;
+                    let _ = self.table.insert_or_update(&self.cache_arena, slot, key);
+                    if expire_ms > 0 {
+                        self.wheel.schedule(TimerEntry {
+                            expire_ms,
+                            ns_id,
+                            kind: TimerKind::KvExpire,
+                            target_id: handle.0,
+                            aux: 0,
+                        });
+                    }
+                }
+                probe.add_simd_probe_steps(1);
+                return Ok((bytes.len() as u64, popcount_bytes(bytes)));
+            }
+        }
+
         let wal_op = if mode == NamespaceMode::Durable {
             self.wal_buf.clear();
             encode_wal_bitmap_set(&mut self.wal_buf, opts.pinned, expire_ms, key, bytes);

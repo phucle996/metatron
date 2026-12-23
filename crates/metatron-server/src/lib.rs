@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod cluster;
 pub mod dispatch;
 pub mod ingress;
 pub mod shard_host;
@@ -21,6 +22,7 @@ use metatron_observability::{
 };
 
 use crate::catalog::NsCatalog;
+use crate::cluster::ClusterCoordinator;
 use crate::dispatch::ServerState;
 use crate::ingress::spawn_tcp_ingress;
 use crate::shard_host::{ProbeKind, ShardCommand, spawn_shards};
@@ -34,6 +36,7 @@ pub struct MetatronServer {
     metrics_handle: Option<MetricsHttpHandle>,
     tcp_join: Option<JoinHandle<()>>,
     uds_join: Option<JoinHandle<()>>,
+    cluster_joins: Vec<JoinHandle<()>>,
     frontline_joins: Vec<JoinHandle<()>>,
     logistics_joins: Vec<JoinHandle<()>>,
     stopped: bool,
@@ -97,6 +100,7 @@ impl MetatronServer {
             config: config.clone(),
             hw,
             sealer,
+            cluster: std::sync::OnceLock::new(),
             shutdown_flag: Arc::clone(&stop_flag),
             boot_ms: epoch_millis(),
             slowlog_threshold_us,
@@ -112,6 +116,19 @@ impl MetatronServer {
         let tcp_handle = spawn_tcp_ingress(Arc::clone(&state), Arc::clone(&stop_flag))?;
         let uds_handle = spawn_uds_listener(Arc::clone(&state), Arc::clone(&stop_flag))?;
 
+        let (state, cluster_joins) = if config.cluster.enabled {
+            let coord = Arc::new(ClusterCoordinator::bind_and_init(
+                &config,
+                tcp_handle.local_addr,
+                hw.core_count as u16,
+            )?);
+            state.cluster_slot_init(Arc::clone(&coord));
+            let joins = coord.spawn_threads(Arc::clone(&state), Arc::clone(&stop_flag))?;
+            (state, joins)
+        } else {
+            (state, Vec::new())
+        };
+
         Ok(Self {
             state,
             stop_flag,
@@ -120,6 +137,7 @@ impl MetatronServer {
             metrics_handle,
             tcp_join: Some(tcp_handle.join),
             uds_join: Some(uds_handle.join),
+            cluster_joins,
             frontline_joins: shard_hosts.frontline_joins,
             logistics_joins: shard_hosts.logistics_joins,
             stopped: false,
@@ -191,6 +209,9 @@ impl MetatronServer {
             let _ = j.join();
         }
         if let Some(j) = self.uds_join.take() {
+            let _ = j.join();
+        }
+        for j in self.cluster_joins.drain(..) {
             let _ = j.join();
         }
         if let Some(m) = self.metrics_handle.take() {

@@ -200,13 +200,28 @@ impl SnapshotItem {
 
 impl CoreShard {
     pub fn export_snapshot(&self, ns_filter: Option<NsId>) -> Vec<SnapshotItem> {
+        self.export_snapshot_filtered(ns_filter, false)
+    }
+
+    pub fn export_durable_snapshot(&self, ns_filter: Option<NsId>) -> Vec<SnapshotItem> {
+        self.export_snapshot_filtered(ns_filter, true)
+    }
+
+    fn export_snapshot_filtered(
+        &self,
+        ns_filter: Option<NsId>,
+        durable_only: bool,
+    ) -> Vec<SnapshotItem> {
         let now_ms = self.clock.now_ms();
         let mut items = Vec::new();
 
         let mut specs: Vec<&NamespaceSpec> = self
             .namespaces
             .values()
-            .filter(|s| ns_filter.is_none_or(|f| f == s.ns_id))
+            .filter(|s| {
+                ns_filter.is_none_or(|f| f == s.ns_id)
+                    && (!durable_only || s.mode == NamespaceMode::Durable)
+            })
             .collect();
         specs.sort_by_key(|s| s.ns_id);
         for spec in specs {
@@ -216,6 +231,14 @@ impl CoreShard {
         for slot in self.table.iter_live_slots(now_ms) {
             let ns_id = NsId(slot.ns_id);
             if ns_filter.is_some_and(|f| f != ns_id) {
+                continue;
+            }
+            if durable_only
+                && self
+                    .namespaces
+                    .get(&ns_id)
+                    .is_none_or(|s| s.mode != NamespaceMode::Durable)
+            {
                 continue;
             }
             let Ok(kind) = unpack_entry_kind(slot.tag_flags) else {
@@ -241,7 +264,14 @@ impl CoreShard {
             .queues
             .keys()
             .copied()
-            .filter(|(nid, _)| ns_filter.is_none_or(|f| f == *nid))
+            .filter(|(nid, _)| {
+                ns_filter.is_none_or(|f| f == *nid)
+                    && (!durable_only
+                        || self
+                            .namespaces
+                            .get(nid)
+                            .is_some_and(|s| s.mode == NamespaceMode::Durable))
+            })
             .collect();
         qkeys.sort();
 

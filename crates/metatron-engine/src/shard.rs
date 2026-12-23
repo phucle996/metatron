@@ -7,7 +7,7 @@ use ahash::RandomState;
 use hashbrown::HashMap;
 use metatron_core::{
     CoreClock, EntryKind, JobId, MetatronError, NamespaceMode, NamespaceSpec, NsId, QueueId,
-    Result, align_up,
+    Result, align_up, encode_fencing_token,
 };
 use metatron_mem::{
     HierarchicalTimingWheel, LARGE_CLASS, MemoryPressureMonitor, SIZE_CLASSES, ShardTable,
@@ -108,7 +108,11 @@ pub struct CoreShard {
     pub(crate) job_queues: FastMap<JobId, (NsId, QueueId)>,
     pub(crate) next_queue_id: u32,
     pub(crate) next_job_seq: u64,
+    pub(crate) fencing_epoch: u64,
     pub(crate) next_fencing_token: u64,
+    pub(crate) capture_wal: bool,
+    pub(crate) next_repl_lsn: u64,
+    pub(crate) captured_wal: Vec<metatron_wal::WalRecord>,
     fired_timers: Vec<TimerEntry>,
     pub(crate) wal_buf: Vec<u8>,
 }
@@ -168,10 +172,40 @@ impl CoreShard {
             job_queues: HashMap::with_hasher(RandomState::new()),
             next_queue_id: 1,
             next_job_seq: 1,
+            fencing_epoch: 0,
             next_fencing_token: 1,
+            capture_wal: false,
+            next_repl_lsn: 1,
+            captured_wal: Vec::new(),
             fired_timers: Vec::with_capacity(64),
             wal_buf: Vec::with_capacity(512),
         }
+    }
+
+    #[inline]
+    pub fn set_fencing_epoch(&mut self, epoch: u64) {
+        if epoch > self.fencing_epoch {
+            self.fencing_epoch = epoch;
+            self.next_fencing_token = 1;
+        }
+    }
+
+    #[inline]
+    pub fn fencing_epoch(&self) -> u64 {
+        self.fencing_epoch
+    }
+
+    #[inline]
+    pub fn set_wal_capture(&mut self, enabled: bool) {
+        self.capture_wal = enabled;
+        if !enabled {
+            self.captured_wal.clear();
+        }
+    }
+
+    #[inline]
+    pub fn drain_captured_wal(&mut self) -> Vec<metatron_wal::WalRecord> {
+        std::mem::take(&mut self.captured_wal)
     }
 
     #[inline]
@@ -455,9 +489,13 @@ impl CoreShard {
 
     #[inline]
     pub(crate) fn alloc_fencing_token(&mut self) -> u64 {
-        let tok = self.next_fencing_token;
+        let seq = self.next_fencing_token;
         self.next_fencing_token = self.next_fencing_token.saturating_add(1).max(1);
-        tok
+        if self.fencing_epoch > 0 {
+            encode_fencing_token(self.fencing_epoch, seq)
+        } else {
+            seq
+        }
     }
 
     #[inline]
@@ -486,22 +524,46 @@ impl CoreShard {
         op: WalOp,
         probe: &mut P,
     ) -> Result<()> {
-        let Some(wal) = self.wal.as_mut() else {
-            return Ok(());
+        let lsn = if let Some(wal) = self.wal.as_mut() {
+            let start = Instant::now();
+            let lsn = wal.append_and_commit(ns_id, op, &self.wal_buf)?;
+            probe.add_wal_commit_us(start.elapsed().as_micros() as u64);
+            self.metrics.uring_commits.fetch_add(1, Ordering::Relaxed);
+            lsn
+        } else {
+            let lsn = self.next_repl_lsn;
+            self.next_repl_lsn = self.next_repl_lsn.saturating_add(1);
+            lsn
         };
-        let start = Instant::now();
-        wal.append_and_commit(ns_id, op, &self.wal_buf)?;
-        probe.add_wal_commit_us(start.elapsed().as_micros() as u64);
-        self.metrics.uring_commits.fetch_add(1, Ordering::Relaxed);
+        if self.capture_wal {
+            self.captured_wal.push(metatron_wal::WalRecord {
+                lsn,
+                ns_id,
+                op,
+                payload: self.wal_buf.clone(),
+            });
+        }
         Ok(())
     }
 
     pub(crate) fn commit_wal_buf_noop(&mut self, ns_id: NsId, op: WalOp) -> Result<()> {
-        let Some(wal) = self.wal.as_mut() else {
-            return Ok(());
+        let lsn = if let Some(wal) = self.wal.as_mut() {
+            let lsn = wal.append_and_commit(ns_id, op, &self.wal_buf)?;
+            self.metrics.uring_commits.fetch_add(1, Ordering::Relaxed);
+            lsn
+        } else {
+            let lsn = self.next_repl_lsn;
+            self.next_repl_lsn = self.next_repl_lsn.saturating_add(1);
+            lsn
         };
-        wal.append_and_commit(ns_id, op, &self.wal_buf)?;
-        self.metrics.uring_commits.fetch_add(1, Ordering::Relaxed);
+        if self.capture_wal {
+            self.captured_wal.push(metatron_wal::WalRecord {
+                lsn,
+                ns_id,
+                op,
+                payload: self.wal_buf.clone(),
+            });
+        }
         Ok(())
     }
 
